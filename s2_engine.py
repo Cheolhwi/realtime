@@ -402,7 +402,7 @@ def _save_s2_quantized_cache(
 ) -> bool:
     cache_root = target.parent
     cache_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if _s2_cache_usable(target, key) or shutil.disk_usage(cache_root).free < min_free_gib * GIB:
+    if _is_cache_usable(target, key) or shutil.disk_usage(cache_root).free < min_free_gib * GIB:
         return False
 
     config = read_json(src_path / "config.json")

@@ -13,6 +13,8 @@ import sys
 import tempfile
 import time
 
+import voice_library
+
 from assets import ROOT, GIB, read_json, write_json, stamp
 from bootstrap import args_for
 
@@ -241,7 +243,19 @@ def session_for(models, out, args):
         def _synthesize(self, text):
             if getattr(self, "phrases_lru", None) is None:
                 return super()._synthesize(text)
-            return self.phrases_lru.play(text, super()._synthesize)
+            stream = self.phrases_lru.play(text, super()._synthesize)
+            if self.controls is None:
+                return stream
+            return self.controls.capture(text, stream)
+
+        def _stop(self, interrupted=False):
+            completed = self.playing and not interrupted
+            if completed and self.controls is not None and self.controls.console:
+                from voice_controls import console_event
+                console_event("reply", text="".join(t for _, t in self.phrases).strip())
+            super()._stop(interrupted=interrupted)
+            if self.controls is not None:
+                self.controls.finish(completed)
 
         def warmup(self):
             import atd_engine
@@ -298,6 +312,7 @@ def session_for(models, out, args):
     )
     print("预热 ATD、Thinker、S2 Pro…")
     session.warmup()
+    session.controls = None
     session.phrases_lru = PhraseCache()
     if not args.no_ssd:
         try:
@@ -456,11 +471,25 @@ def main():
         check()
         return
     args = args_for(sys.argv[1:])
+    if voice_library.manage(args):
+        return
+    try:
+        selected = voice_library.select_voice(args)
+    except (ValueError, OSError) as exc:
+        raise SystemExit(f"无法加载音色 · {exc}") from exc
+    print(f"当前音色 · {selected or '临时参考'}")
     if args.native:
         native(args)
     import mlx.core as mx
     from runtime import AudioOut, Policy, OUT_RATE
 
+    if args.preview_voice is not None:
+        from s2_engine import load_s2_optimized
+        from voice_controls import preview
+
+        tts = load_s2_optimized(ROOT / "s2", cache_dir=None if args.no_ssd else CACHE)
+        preview(tts, args)
+        return
     models = load_all(args)
     if models[2].sample_rate != OUT_RATE:
         raise RuntimeError("S2 Pro 采样率与预期 44100 Hz 不一致")
@@ -473,6 +502,13 @@ def main():
         elif args.smoke:
             smoke(session, out, policy)
         else:
+            from voice_controls import VoiceControls
+
+            if args.voice is not None:
+                voice_library.remember(selected)
+            if sys.stdin and (sys.stdin.isatty() or os.environ.get("REALTIME_CONSOLE") == "1"):
+                session.controls = VoiceControls(selected)
+                print("终端命令 · /voices 列表 · /voice 名称 切换 · /save-voice 名称 保存上一句")
             live(session, out, policy, args)
     except KeyboardInterrupt:
         print("\n停止聆听。")

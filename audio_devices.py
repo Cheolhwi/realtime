@@ -165,12 +165,28 @@ def interrupt(session, out, policy):
 def live(session, out, policy, args, echo_factory=None):
     import sounddevice as sd
 
+    from voice_controls import console_event
+
     hal = CoreAudio()
     pinned = {}
     delay = 0.4
+    controls = getattr(session, "controls", None)
+
+    def commands():
+        if controls is None:
+            return False
+        controls.poll(session)
+        if getattr(controls, "devices", None) is None:
+            return False
+        args.input_device, args.output_device = controls.devices
+        controls.devices = None
+        pinned.clear()
+        return True
+
     while True:
         started = None
         try:
+            commands()
             route = hal.route(args)
             refresh(sd)
             devices, names = resolve(sd, args, pinned)
@@ -178,6 +194,8 @@ def live(session, out, policy, args, echo_factory=None):
             with ExitStack() as stack:
                 audio.open(sd, stack, devices)
                 started = check_at = time.monotonic()
+                level = 0.0
+                console_event("ready", route=names)
                 mode = "WebRTC AEC3 回声消除已开启" if echo_factory else "建议佩戴耳机"
                 print(f"正在聆听 · {names} · {mode} · 按 Control-C 停止。", flush=True)
                 while True:
@@ -187,12 +205,28 @@ def live(session, out, policy, args, echo_factory=None):
                             raise AudioLost("系统默认音频设备已切换")
                         audio.check(now)
                         check_at = now + 0.25
+                        if commands():
+                            raise AudioLost("正在切换指定设备")
+                        if controls is not None and controls.console:
+                            console_event(
+                                "status",
+                                level=level,
+                                playing=session.playing,
+                                listening=session.listening,
+                                can_save=controls.last is not None,
+                                turns=policy.commits,
+                                voice=controls.name,
+                                latency=policy.ttfa[-1] if policy.ttfa else None,
+                            )
+                            level *= 0.4
                     policy.sample(out)
                     try:
                         chunk = audio.mic.take(session.atd.samples_needed)
                     except BufferError as exc:
                         raise AudioLost("麦克风丢帧或积压") from exc
                     if chunk is not None:
+                        if controls is not None and controls.console:
+                            level = min(1.0, max(level, float(abs(chunk).max()) * 3))
                         policy.feed(session, chunk)
                     elif not session.advance():
                         audio.mic.wait(0.003)
@@ -205,5 +239,6 @@ def live(session, out, policy, args, echo_factory=None):
                 f"音频重连 · {exc} · {delay:g} 秒后重试，按 Control-C 停止。",
                 flush=True,
             )
+            console_event("reconnecting", text=str(exc))
             time.sleep(delay)
             delay = min(5.0, delay * 2)

@@ -12,15 +12,24 @@ import shutil
 import subprocess
 import sys
 
+import voice_library
+
 SOURCE = Path(__file__).resolve().parent
 TARGET = Path.home() / "Documents" / "realtime_voice"
 FILES = (
     "Start.command",
+    "Console.command",
+    "console_server.py",
+    "console.html",
+    "console.css",
+    "console.js",
     "bootstrap.py",
     "assets.py",
     "prefix.py",
     "staging.py",
     "voice.py",
+    "voice_library.py",
+    "voice_controls.py",
     "runtime.py",
     "audio_devices.py",
     "atd_engine.py",
@@ -52,7 +61,7 @@ def stage(src, dst):
         if not to.exists():
             with to.open("xb") as out:
                 out.write((src / name).read_bytes())
-        if name == "Start.command":
+        if name.endswith(".command"):
             to.chmod(0o700)
 
 
@@ -76,7 +85,9 @@ def args_for(argv):
         "--offline", action="store_true", help="严禁联网，只用已经准备好的环境和模型"
     )
     ap.add_argument("--no-ssd", action="store_true", help="不用持久化的 4 位副本")
-    ap.add_argument("--no-aec", action="store_true", help="关闭默认回声消除，建议戴耳机")
+    ap.add_argument(
+        "--no-aec", action="store_true", help="关闭默认回声消除，建议戴耳机"
+    )
     ap.add_argument("--no-eager", action="store_true", help="关闭提前生成")
     ap.add_argument(
         "--buffer", type=float, default=0.25, help="播放预缓冲秒数，0.05–0.5"
@@ -87,11 +98,11 @@ def args_for(argv):
         "--ref-audio", type=lambda x: str(Path(x).expanduser().resolve(strict=True))
     )
     ap.add_argument("--ref-text")
+    voice_library.arguments(ap, modes)
     a = ap.parse_args(argv)
     if not 0.05 <= a.buffer <= 0.5:
         ap.error("--buffer 必须在 0.05 和 0.5 之间")
-    if bool(a.ref_audio) != bool(a.ref_text):
-        ap.error("请同时传入 --ref-audio 和 --ref-text")
+    voice_library.check_args(ap, a)
     return a
 
 
@@ -155,6 +166,11 @@ def main(argv):
     for name in (".venv", ".managed-env", ".run.lock", "models", "cache"):
         if (TARGET / name).is_symlink():
             raise RuntimeError(f"目标已有符号链接 {name}，已停止。")
+    voice_library.ROOT = TARGET / "voices"
+    if voice_library.manage(a):
+        return
+    if not a.devices and not a.ref_audio:
+        voice_library.select_voice(a)
     os.chdir(TARGET)
     os.environ.update(
         HF_HUB_DISABLE_TELEMETRY="1",
@@ -184,11 +200,18 @@ def main(argv):
                 env=private,
             )
             return
-        run(py, "-B", "assets.py", *(["--offline"] if a.offline else []))
+        if a.preview_voice is None:
+            run(py, "-B", "assets.py", *(["--offline"] if a.offline else []))
+        elif not (TARGET / "models/s2/config.json").is_file():
+            raise RuntimeError("本地缺少 S2 Pro，请先运行 --prepare。")
         opts = list(argv)
-        if a.ref_audio:
+        if a.ref_audio or a.ref_text_file:
             for k, s in enumerate(opts):
-                if s == "--ref-audio":
+                if s == "--ref-text-file":
+                    opts[k + 1] = str(a.ref_text_file)
+                elif s.startswith("--ref-text-file="):
+                    opts[k] = "--ref-text-file=" + str(a.ref_text_file)
+                elif s == "--ref-audio":
                     opts[k + 1] = a.ref_audio
                 elif s.startswith("--ref-audio="):
                     opts[k] = "--ref-audio=" + a.ref_audio
@@ -203,6 +226,6 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\n已停止。下次运行可继续下载。")
         sys.exit(130)
-    except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"启动未完成。{exc}", file=sys.stderr)
         sys.exit(1)

@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="voice-token" content="__LOCAL_TOKEN__" />
+    <title>Realtime Voice · 语音工作台</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="console.css" />
+    <script src="console.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="bar">
+        <a class="brand" href="#studio"
+          ><span class="logo"><i></i><i></i><i></i><i></i><i></i></span>Realtime Voice</a
+        >
+        <nav>
+          <a href="#studio" data-page="studio"><b data-i="wave"></b>工作台</a>
+          <a href="#library" data-page="library"><b data-i="library"></b>音色库</a>
+          <a href="#logs" data-page="logs"><b data-i="terminal"></b>运行日志</a>
+        </nav>
+        <div class="status">
+          <span id="network"><i></i>连接中</span
+          ><button class="icon" data-open="help" title="使用帮助" aria-label="使用帮助">
+            <b data-i="help"></b>
+          </button>
+        </div>
+      </div>
+    </header>
+    <main>
+      <div id="error" role="alert" hidden></div>
+      <div id="liveBanner" hidden><span id="miniStatus"></span><button id="stopMini">停止</button></div>
+      <section id="studio">
+        <div class="title">
+          <div>
+            <h1>语音工作台</h1>
+            <span class="model">Fish Realtime1-Mini</span>
+          </div>
+          <button class="outline" data-open="prefs"><b data-i="sliders"></b>偏好设置</button>
+        </div>
+        <div class="split">
+          <div id="stage">
+            <div class="stagebar">
+              <span class="state"><i></i><span id="phase">待机中</span></span
+              ><time id="timer">00:00</time>
+            </div>
+            <canvas aria-hidden="true" id="wave"></canvas>
+            <div class="controls">
+              <button class="primary" id="start" disabled>
+                <b data-i="mic"></b><span>开始对话</span>
+              </button>
+              <div id="hint">开始后可直接说话，随时插话打断</div>
+            </div>
+          </div>
+          <article class="settings">
+            <div class="row">
+              <h2>会话设置</h2>
+              <button id="refresh" class="icon" title="刷新设备" aria-label="刷新设备">
+                <b data-i="refresh"></b>
+              </button>
+            </div>
+            <div class="field">
+              <div class="row">
+                <label for="voice">助手音色</label><a href="#library">管理音色 <b data-i="arrow"></b></a>
+              </div>
+              <div class="select voice">
+                <b data-i="wave"></b
+                ><select id="voice">
+                  <option value="off">自然音色（随机）</option></select
+                ><b data-i="down"></b>
+              </div>
+            </div>
+            <div class="field">
+              <label for="input">麦克风</label>
+              <div class="select">
+                <b data-i="mic"></b
+                ><select id="input">
+                  <option value="">跟随系统默认</option></select
+                ><b data-i="down"></b>
+              </div>
+            </div>
+            <div class="field">
+              <label for="output">扬声器</label>
+              <div class="select">
+                <b data-i="speaker"></b
+                ><select id="output">
+                  <option value="">跟随系统默认</option></select
+                ><b data-i="down"></b>
+              </div>
+            </div>
+            <label class="row toggle"
+              >回声消除 <span class="tag">AEC3</span
+              ><input id="aec" type="checkbox" role="switch" checked
+            /></label>
+          </article>
+        </div>
+        <div id="privacy" hidden>离开前请点“停止对话”。控制台失去连接约 90 秒后会自动停止会话。</div>
+        <article class="transcript">
+          <div class="row">
+            <h2><b data-i="message"></b>助手回复</h2>
+            <span id="count" class="count">0</span>
+            <div class="actions">
+              <button class="outline small" id="save" data-open="saveModal" disabled>
+                <b data-i="bookmark"></b>保存上一句音色
+              </button>
+              <button class="icon" id="clear" aria-label="清空回复列表" title="清空回复列表" disabled>
+                <b data-i="trash"></b>
+              </button>
+            </div>
+          </div>
+          <div id="empty" class="empty">
+            <div class="miniWave" aria-hidden="true"></div>
+            <strong>等待第一轮对话</strong>
+            <span>助手说完后，回复文字会显示在这里</span>
+          </div>
+          <div id="replies" hidden aria-live="polite"></div>
+        </article>
+      </section>
+      <section id="library" hidden>
+        <div class="title">
+          <div>
+            <h1>音色库</h1>
+            <span class="model" id="total">0 个自定义音色</span>
+          </div>
+          <button class="primary" data-open="addModal"><b data-i="plus"></b>导入音色</button>
+        </div>
+        <div id="cards"></div>
+        <article class="empty libraryEmpty" id="emptyLib">
+          <b data-i="library"></b><strong>添加第一个专属音色</strong>
+          <span>导入一段清晰的单人录音，或在工作台保存助手刚刚说完的短句。</span>
+          <button class="outline" data-open="addModal"><b data-i="upload"></b>选择录音</button>
+        </article>
+        <p class="note">
+          “原声”播放你导入的录音，“合成试听”使用 S2 Pro 朗读一段新文字。合成试听需先停止实时对话。
+        </p>
+      </section>
+      <section id="logs" hidden>
+        <div class="title">
+          <div>
+            <h1>运行日志</h1>
+            <span class="model">最近 160 行</span>
+          </div>
+          <button class="outline" id="copy"><b data-i="copy"></b>复制日志</button>
+        </div>
+        <div class="terminal">
+          <div class="row"><span>Realtime Voice</span><span id="logStatus">待机中</span></div>
+          <pre id="log"></pre>
+        </div>
+        <p class="note">日志可能包含助手回复和本机路径，仅保留在服务内存中。分享前请检查内容。</p>
+      </section>
+      <footer>
+        <span><b data-i="shield"></b>本机推理 · 语音不上传</span><span>MLX Audio <i></i> S2 Pro</span>
+      </footer>
+    </main>
+    <dialog id="addModal">
+      <form id="upload">
+        <h2>导入音色</h2>
+        <p>使用你有权使用的单人说话录音，建议 10–20 秒。</p>
+        <label
+          >音色名称<input type="text" name="name" required maxlength="64" placeholder="例如 晴天"
+        /></label>
+        <label class="drop" id="drop"
+          ><input
+            id="file"
+            name="file"
+            type="file"
+            required
+            accept=".wav,.m4a,.mp3,.aac,.flac,.caf,.aif,.aiff,.ogg"
+          /><b data-i="upload"></b><strong id="filename">拖入录音或点击选择</strong
+          ><span>WAV、M4A、MP3 等 · 最长 30 秒 · 25 MB</span></label
+        >
+        <label
+          >录音原文<textarea
+            name="text"
+            required
+            rows="4"
+            maxlength="4000"
+            placeholder="请逐字填写录音中的话，包含标点。"
+          ></textarea>
+        </label>
+        <div class="buttons">
+          <button type="button" class="outline" data-close>取消</button
+          ><button type="submit" class="primary">导入音色</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="saveModal">
+      <form id="saveForm">
+        <h2>保存上一句音色</h2>
+        <p>将最近一次完整回复的最后一个短句和对应原文保存为参考音色。不会保存麦克风录音。</p>
+        <label
+          >音色名称<input
+            name="name"
+            type="text"
+            required
+            maxlength="64"
+            placeholder="例如 晴天"
+            autofocus
+        /></label>
+        <div class="buttons">
+          <button class="outline" type="button" data-close>取消</button
+          ><button type="submit" class="primary">保存音色</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="prefs">
+      <form id="preferences">
+        <h2>偏好设置</h2>
+        <p>设置保存在当前浏览器，下次开始对话时生效。</p>
+        <label class="row toggle"
+          >提前生成回复<input id="eager" type="checkbox" role="switch" checked
+        /></label>
+        <p>在你说完前尝试生成回复，以减少等待。</p>
+        <label class="row" for="buffer">播放预缓冲 <output id="ms">250 ms</output></label>
+        <input type="range" id="buffer" min="50" max="500" step="25" value="250" />
+        <p>声音断续时可适当增加缓冲，首句播放也会稍晚。</p>
+        <div class="buttons">
+          <button class="outline" id="resetPrefs" type="button">恢复默认</button
+          ><button type="submit" class="primary">完成</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="confirm">
+      <form id="confirmForm">
+        <h2 id="confirmTitle"></h2>
+        <p id="confirmText"></p>
+        <div class="buttons">
+          <button class="outline" type="button" data-close>取消</button
+          ><button class="primary" type="submit">确认</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="help">
+      <div class="help">
+        <h2>使用帮助</h2>
+        <p>
+          双击项目里的 Console.command
+          打开控制台。保留终端窗口，点击“开始对话”，等到“正在聆听”再说话。首次使用请允许终端访问麦克风。
+        </p>
+        <h3>切换音色和设备</h3>
+        <p>
+          在音色库导入录音后即可选用。切换音色会等本轮对话结束。设备跟随系统时，摘戴耳机会自动重新连接，中途可能会打断回复。
+        </p>
+        <h3>停止和退出</h3>
+        <p>
+          点击“停止对话”立即请求关闭麦克风。关掉网页后，服务最多等待约 90
+          秒再自动停止会话。要退出整个控制台，请在终端按 Control-C。
+        </p>
+        <div class="buttons"><button class="primary" data-close>知道了</button></div>
+      </div>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>
