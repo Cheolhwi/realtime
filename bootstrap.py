@@ -25,6 +25,7 @@ FILES = (
     "audio_devices.py",
     "atd_engine.py",
     "thinker_engine.py",
+    "mtp_weights.py",
     "s2_engine.py",
     "test_local.py",
     "README.md",

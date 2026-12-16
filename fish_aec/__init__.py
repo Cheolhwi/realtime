@@ -11,7 +11,7 @@ from scipy.signal import firwin, upfirdn
 from .pywebrtc_audio import EchoCanceller
 from runtime import Mic, IN_RATE, OUT_RATE
 
-BLOCK = OUT_RATE // 100  # 10 ms at 44.1 kHz
+BLOCK = OUT_RATE // 100
 UP, DOWN = 160, 441
 # A causal polyphase low-pass applied identically to reference and capture.
 # One previous 10 ms block exceeds the filter support and keeps exact phase.

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 from functools import partial
+import json
+from pathlib import Path
 from queue import Empty, SimpleQueue
 import time
 from types import MethodType
@@ -21,8 +23,8 @@ from mlx_audio.lm.models.base import (
     create_causal_mask,
     scaled_dot_product_attention,
 )
-from mlx_audio.lm.models.cache import _BaseCache, make_prompt_cache
-from mlx_audio.lm.models.qwen3_5 import GatedDeltaNet
+from mlx_audio.lm.models.cache import ArraysCache, KVCache, _BaseCache, make_prompt_cache
+from mlx_audio.lm.models.qwen3_5 import DecoderLayer, GatedDeltaNet
 from mlx_audio.lm.models.qwen3_next import (
     Qwen3NextAttention,
     Qwen3NextMLP,
@@ -341,6 +343,71 @@ def _get_gdn_qk_norm(head_k_dim: int):
     return fn
 
 
+class GDNCache(ArraysCache):
+    def __init__(self, size: int = 2, left_padding: Optional[List[int]] = None):
+        super().__init__(size=size, left_padding=left_padding)
+        self.recording = False
+        self.conv_input: Optional[mx.array] = None
+        self.gdn_inputs: Optional[tuple] = None
+
+    def clear_tape(self) -> None:
+        self.recording = False
+        self.conv_input = None
+        self.gdn_inputs = None
+
+    def __deepcopy__(self, memo):
+        dup = GDNCache(size=len(self.cache))
+        memo[id(self)] = dup
+        dup.cache = deepcopy(self.cache, memo)
+        dup.left_padding = deepcopy(self.left_padding, memo)
+        dup.lengths = deepcopy(self.lengths, memo)
+        return dup
+
+
+def finish_verification(layers, cache, keep: int, rejected: int, *, sync: bool = True) -> None:
+    to_eval = []
+    for lyr, c in zip(layers, cache):
+        if getattr(lyr, "is_linear", False):
+            conv_in = getattr(c, "conv_input", None)
+            gdn_in = getattr(c, "gdn_inputs", None)
+            if rejected > 0:
+                if conv_in is None or gdn_in is None:
+                    raise RuntimeError("Missing GDN verification tape for rollback")
+                gdn = lyr.linear_attn
+                n_keep = gdn.conv_kernel_size - 1
+                new_cs = mx.contiguous(conv_in[:, keep : keep + n_keep, :])
+                q, k, v, a, b, state_0 = gdn_in
+                _, new_rs = _fast_gated_delta_update(
+                    q[:, :keep],
+                    k[:, :keep],
+                    v[:, :keep],
+                    a[:, :keep],
+                    b[:, :keep],
+                    gdn.A_log,
+                    gdn.dt_bias,
+                    state_0,
+                    None,
+                    use_kernel=not gdn.training,
+                )
+                c[0] = new_cs
+                c[1] = new_rs
+                c.advance(-rejected)
+                to_eval.extend((new_cs, new_rs))
+            if hasattr(c, "clear_tape"):
+                c.clear_tape()
+            else:
+                c.recording = False
+                c.conv_input = None
+                c.gdn_inputs = None
+        elif rejected > 0:
+            c.trim(rejected)
+    if to_eval:
+        if sync:
+            mx.eval(to_eval)
+        else:
+            mx.async_eval(to_eval)
+
+
 class _FastGatedDeltaNet(GatedDeltaNet):
     def __call__(
         self,
@@ -369,6 +436,7 @@ class _FastGatedDeltaNet(GatedDeltaNet):
         if mask is not None:
             qkv = mx.where(mask[..., None], qkv, 0)
         conv_input = mx.concatenate([conv_state, qkv], axis=1)
+        recording = cache is not None and getattr(cache, "recording", False)
         if cache is not None:
             n_keep = self.conv_kernel_size - 1
             if cache.lengths is not None:
@@ -377,6 +445,8 @@ class _FastGatedDeltaNet(GatedDeltaNet):
                 cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
             else:
                 cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
+            if recording:
+                cache.conv_input = conv_input
         conv_out = nn.silu(self.conv1d(conv_input))
 
         q, k, v = mx.split(conv_out, [self.key_dim, 2 * self.key_dim], axis=-1)
@@ -386,6 +456,8 @@ class _FastGatedDeltaNet(GatedDeltaNet):
 
         state = cache[1] if cache is not None else None
         q, k = self._norm_qk(q, k)
+        if recording:
+            cache.gdn_inputs = (q, k, v, a, b, state)
 
         out, state = _fast_gated_delta_update(
             q,
@@ -689,6 +761,818 @@ def fast_generate_step(
         token, logprobs = next_token, next_logprobs
 
 
+class ThinkerMTP(nn.Module):
+    def __init__(self, args):
+        super().__init__()
+        self.args = args
+        self.pre_fc_norm_embedding = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self.pre_fc_norm_hidden = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self.fc = nn.Linear(args.hidden_size * 2, args.hidden_size, bias=False)
+        self.layers = [
+            DecoderLayer(args=args, layer_idx=args.full_attention_interval - 1)
+        ]
+        self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self.draft_head: Optional[nn.Module] = None
+        self.draft_token_ids: Optional[mx.array] = None
+        self._compiled_by_t: dict[int, tuple[Callable, Callable]] = {}
+        self._compiled_draft_argmax: Optional[Callable] = None
+        self._cache_key: str = "mtp-custom"
+
+    def __call__(
+        self,
+        input_embeddings: mx.array,
+        hidden_states: mx.array,
+        cache: Optional[Any] = None,
+        *,
+        last_only: bool = False,
+    ) -> mx.array:
+        layer_cache = cache[0] if isinstance(cache, list) else cache
+        t_len = int(input_embeddings.shape[1])
+        pair = (
+            self._compiled_by_t.get(t_len)
+            if (input_embeddings.shape[0] == 1 and layer_cache is not None)
+            else None
+        )
+        if pair is not None:
+            pre_fn, post_fn = pair
+            attn = self.layers[0].self_attn
+            x, queries, gate, keys, values = pre_fn(input_embeddings, hidden_states)
+            offset = layer_cache.offset
+            keys = attn.rope(keys, offset=offset)
+            keys, values = layer_cache.update_and_fetch(keys, values)
+            if last_only and t_len > 1 and 1 in self._compiled_by_t:
+                q_last = attn.rope(queries[:, :, -1:, :], offset=offset + t_len - 1)
+                out = scaled_dot_product_attention(
+                    q_last, keys, values, cache=layer_cache, scale=attn.scale, mask=None
+                )
+                return self._compiled_by_t[1][1](x[:, -1:, :], out, gate[:, -1:, :])
+            mask = None if t_len == 1 else create_attention_mask(x, layer_cache)
+            queries = attn.rope(queries, offset=offset)
+            out = scaled_dot_product_attention(
+                queries, keys, values, cache=layer_cache, scale=attn.scale, mask=mask
+            )
+            res = post_fn(x, out, gate)
+            return res[:, -1:, :] if (last_only and t_len > 1) else res
+
+        e = self.pre_fc_norm_embedding(input_embeddings)
+        h = self.pre_fc_norm_hidden(hidden_states)
+        x = self.fc(mx.concatenate([e, h], axis=-1))
+        mask = create_attention_mask(x, layer_cache)
+        x = self.layers[0](x, mask=mask, cache=layer_cache)
+        res = self.norm(x)
+        return res[:, -1:, :] if (last_only and t_len > 1) else res
+
+
+def _optimize_mtp_module(mtp: ThinkerMTP) -> None:
+    layer = mtp.layers[0]
+    attn = layer.self_attn
+    if not hasattr(attn, "qkv_proj") and _can_fuse_linears(
+        [attn.q_proj, attn.k_proj, attn.v_proj]
+    ):
+        q_dim = attn.num_attention_heads * attn.head_dim * 2
+        kv_dim = attn.num_key_value_heads * attn.head_dim
+        attn.qkv_proj = _fuse_linears([attn.q_proj, attn.k_proj, attn.v_proj])
+        attn._qkv_splits = [q_dim, q_dim + kv_dim]
+        mx.eval(attn.qkv_proj.parameters())
+        del attn.q_proj, attn.k_proj, attn.v_proj
+        attn.__class__ = _FastQwen3NextAttention
+
+    mlp = layer.mlp
+    if isinstance(mlp, Qwen3NextSparseMoeBlock):
+        shared = mlp.shared_expert
+        if not hasattr(shared, "gate_up_proj") and _can_fuse_linears(
+            [shared.gate_proj, shared.up_proj]
+        ):
+            shared.gate_up_proj = _fuse_linears([shared.gate_proj, shared.up_proj])
+            mx.eval(shared.gate_up_proj.parameters())
+            del shared.gate_proj, shared.up_proj
+            shared.__class__ = _FastQwen3NextMLP
+        mlp._route = _get_moe_router(mlp.top_k, mlp.norm_topk_prob)
+        mlp.__class__ = _FastQwen3NextSparseMoeBlock
+
+    mtp._compiled_by_t = {}
+    if hasattr(attn, "qkv_proj"):
+        for t_len in (1, 2, 3, 4):
+            def _make_pair(T: int):
+                @mx.compile
+                def _pre(inp_emb: mx.array, hid: mx.array):
+                    e = mtp.pre_fc_norm_embedding(inp_emb)
+                    h = mtp.pre_fc_norm_hidden(hid)
+                    x = mtp.fc(mx.concatenate([e, h], axis=-1))
+                    xn = layer.input_layernorm(x)
+                    q_out, k_raw, v_raw = mx.split(
+                        attn.qkv_proj(xn), attn._qkv_splits, axis=-1
+                    )
+                    queries, gate = mx.split(
+                        q_out.reshape(1, T, attn.num_attention_heads, -1), 2, axis=-1
+                    )
+                    gate = gate.reshape(1, T, -1)
+                    queries = attn.q_norm(queries).transpose(0, 2, 1, 3)
+                    keys = attn.k_norm(
+                        k_raw.reshape(1, T, attn.num_key_value_heads, -1)
+                    ).transpose(0, 2, 1, 3)
+                    values = v_raw.reshape(
+                        1, T, attn.num_key_value_heads, -1
+                    ).transpose(0, 2, 1, 3)
+                    return x, queries, gate, keys, values
+
+                @mx.compile
+                def _post(x: mx.array, attn_out: mx.array, gate: mx.array):
+                    flat = attn_out.transpose(0, 2, 1, 3).reshape(1, T, -1)
+                    r = attn.o_proj(flat * mx.sigmoid(gate))
+                    h = x + r
+                    y = h + layer.mlp(layer.post_attention_layernorm(h))
+                    return mtp.norm(y)
+
+                return _pre, _post
+
+            mtp._compiled_by_t[t_len] = _make_pair(t_len)
+
+
+def load_thinker_mtp(
+    language_model,
+    path_or_dir: Path | str,
+    *,
+    draft_k: int = 1,
+) -> ThinkerMTP:
+    src = Path(path_or_dir)
+    cache_key = src.name
+    bits, group_size, mode = 4, 64, "affine"
+    if src.is_dir():
+        cfg = json.loads((src / "config.json").read_text())
+        qcfg = cfg.get("quantization", {})
+        bits = int(qcfg.get("bits", 4))
+        group_size = int(qcfg.get("group_size", 64))
+        mode = str(qcfg.get("mode", "affine"))
+        weights_file = src / cfg["weights_file"]
+        complete = src / "complete.json"
+        if complete.is_file():
+            cache_key = json.loads(complete.read_text()).get("key", cache_key)
+    else:
+        weights_file = src
+
+    weights = mx.load(str(weights_file))
+    mtp = ThinkerMTP(language_model.args)
+    if any(k.endswith(".scales") for k in weights):
+        nn.quantize(
+            mtp,
+            group_size=group_size,
+            bits=bits,
+            mode=mode,
+            class_predicate=lambda p, _m: f"{p}.scales" in weights,
+        )
+    mtp.load_weights(list(weights.items()), strict=True)
+    mx.eval(mtp.parameters())
+    _optimize_mtp_module(mtp)
+    mtp._cache_key = cache_key
+
+    language_model.mtp = mtp
+    language_model._mtp_draft_k = int(draft_k)
+    language_model._compiled_verify_steps = {}
+    return mtp
+
+
+def attach_draft_shortlist(
+    language_model,
+    tokenizer,
+    *,
+    n_ascii: int = 40000,
+    n_cjk: int = 55328,
+    eos_token_id: Optional[int] = None,
+    cache_path: Optional[Path | str] = None,
+) -> int:
+    mtp = getattr(language_model, "mtp", None)
+    if mtp is None:
+        raise RuntimeError("MTP module is not loaded on language_model")
+
+    vocab_n = int(getattr(tokenizer, "vocab_size", 248044))
+    eos = (
+        eos_token_id
+        if eos_token_id is not None
+        else getattr(language_model, "_eos_token_id", 248046)
+    )
+    ids_np = None
+    cpath = Path(cache_path) if cache_path is not None else None
+    if cpath is not None and cpath.is_file() and not cpath.is_symlink():
+        try:
+            loaded = np.load(cpath, allow_pickle=False)
+            if (
+                isinstance(loaded, np.ndarray)
+                and loaded.dtype == np.int32
+                and loaded.ndim == 1
+                and loaded.size > 0
+                and int(loaded.max()) < int(language_model.args.vocab_size)
+                and (eos is None or int(eos) in loaded)
+            ):
+                ids_np = loaded
+        except (OSError, ValueError, EOFError):
+            ids_np = None
+
+    if ids_np is None:
+        cjk_punct = set("，。！？、；：“”‘’（）《》【】—…·")
+        ascii_ids: list[int] = []
+        cjk_ids: list[int] = []
+        punct_ids: list[int] = []
+        for tid in range(vocab_n):
+            s = tokenizer.decode([tid])
+            if not s:
+                continue
+            if any("\u4e00" <= ch <= "\u9fff" for ch in s):
+                cjk_ids.append(tid)
+            elif any(ch in cjk_punct for ch in s):
+                punct_ids.append(tid)
+            elif all(ord(ch) < 128 for ch in s):
+                ascii_ids.append(tid)
+        pool = set(ascii_ids[:n_ascii]) | set(cjk_ids[:n_cjk]) | set(punct_ids)
+        if eos is not None:
+            pool.add(int(eos))
+        ids_np = np.asarray(sorted(pool), dtype=np.int32)
+        if cpath is not None:
+            tmp = cpath.with_suffix(".tmp.npy")
+            try:
+                cpath.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with tmp.open("wb") as fh:
+                    np.save(fh, ids_np, allow_pickle=False)
+                tmp.replace(cpath)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+
+    row_ids = mx.array(ids_np, dtype=mx.int32)
+
+    tie = bool(getattr(getattr(language_model, "args", None), "tie_word_embeddings", False))
+    src_head = language_model.model.embed_tokens if tie else language_model.lm_head
+    if isinstance(src_head, (nn.QuantizedLinear, nn.QuantizedEmbedding)):
+        in_dims = int(src_head.scales.shape[1]) * int(src_head.group_size)
+        head = nn.QuantizedLinear(
+            in_dims,
+            int(row_ids.shape[0]),
+            bias=False,
+            group_size=src_head.group_size,
+            bits=src_head.bits,
+            mode=src_head.mode,
+        )
+        head.weight = mx.contiguous(src_head.weight[row_ids])
+        head.scales = mx.contiguous(src_head.scales[row_ids])
+        if src_head.get("biases") is not None:
+            head.biases = mx.contiguous(src_head.biases[row_ids])
+    else:
+        head = nn.Linear(int(src_head.weight.shape[1]), int(row_ids.shape[0]), bias=False)
+        head.weight = mx.contiguous(src_head.weight[row_ids])
+
+    mx.eval(head.parameters(), row_ids)
+    mtp.draft_head = head
+    mtp.draft_token_ids = row_ids
+    mtp._compiled_draft_argmax = None
+    return int(row_ids.shape[0])
+
+
+def clear_draft_shortlist(language_model) -> None:
+    mtp = getattr(language_model, "mtp", None)
+    if mtp is not None:
+        mtp.draft_head = None
+        mtp.draft_token_ids = None
+        mtp._compiled_draft_argmax = None
+
+
+def _advance_mtp_cache(
+    mtp: ThinkerMTP,
+    mtp_cache: KVCache,
+    last_hidden: Optional[mx.array],
+    embeddings: mx.array,
+    hidden_states: mx.array,
+) -> mx.array:
+    seq_len = int(embeddings.shape[1])
+    if last_hidden is None:
+        if seq_len > 1:
+            mtp(embeddings[:, 1:, :], hidden_states[:, :-1, :], mtp_cache)
+    else:
+        pair_hid = (
+            last_hidden
+            if seq_len == 1
+            else mx.concatenate([last_hidden, hidden_states[:, :-1, :]], axis=1)
+        )
+        mtp(embeddings, pair_hid, mtp_cache)
+    return hidden_states[:, -1:, :]
+
+
+def _build_compiled_step(language_model, T: int, *, record_tapes: bool):
+    backbone = getattr(language_model, "model", None)
+    layers = getattr(backbone, "layers", None)
+    if backbone is None or not layers or T < 1:
+        return None
+    tie_embeddings = bool(
+        getattr(getattr(language_model, "args", None), "tie_word_embeddings", False)
+    )
+    if not tie_embeddings and not hasattr(language_model, "lm_head"):
+        return None
+
+    segments = []
+    cur = []
+    for idx, lyr in enumerate(layers):
+        if getattr(lyr, "is_linear", False):
+            cur.append((idx, lyr))
+        else:
+            segments.append((tuple(cur), idx, lyr))
+            cur = []
+    tail_linear = tuple(cur)
+    if not segments:
+        return None
+    if not all(hasattr(fa_lyr.self_attn, "qkv_proj") for _, _, fa_lyr in segments):
+        return None
+
+    def _inline_gdn(xs, glist, flat_states):
+        out_states = []
+        tapes = []
+        for k, (_, lyr) in enumerate(glist):
+            rs = flat_states[2 * k]
+            cs = flat_states[2 * k + 1]
+            h_in = lyr.input_layernorm(xs)
+            gdn = lyr.linear_attn
+            qkv = gdn.in_proj_qkv(h_in)
+            z = gdn.in_proj_z(h_in).reshape(1, T, gdn.num_v_heads, gdn.head_v_dim)
+            b = gdn.in_proj_b(h_in)
+            a = gdn.in_proj_a(h_in)
+            conv_in = mx.concatenate([cs, qkv], axis=1)
+            new_cs = conv_in[:, -(gdn.conv_kernel_size - 1) :, :]
+            conv_out = nn.silu(gdn.conv1d(conv_in))
+            q, k_t, v = mx.split(conv_out, [gdn.key_dim, 2 * gdn.key_dim], axis=-1)
+            q = q.reshape(1, T, gdn.num_k_heads, gdn.head_k_dim)
+            k_t = k_t.reshape(1, T, gdn.num_k_heads, gdn.head_k_dim)
+            v = v.reshape(1, T, gdn.num_v_heads, gdn.head_v_dim)
+            q, k_t = gdn._norm_qk(q, k_t)
+            y, new_rs = _fast_gated_delta_update(
+                q, k_t, v, a, b, gdn.A_log, gdn.dt_bias, rs, None, use_kernel=True
+            )
+            r = gdn.out_proj(gdn.norm(y, z).reshape(1, T, -1))
+            h = xs + r
+            xs = h + lyr.mlp(lyr.post_attention_layernorm(h))
+            out_states.append(new_rs)
+            out_states.append(new_cs)
+            if record_tapes:
+                tapes.extend((conv_in, q, k_t, v, a, b))
+        return xs, out_states, tapes
+
+    def _inline_fa_pre(xs, fa_lyr):
+        attn = fa_lyr.self_attn
+        xn = fa_lyr.input_layernorm(xs)
+        q_out, k_raw, v_raw = mx.split(attn.qkv_proj(xn), attn._qkv_splits, axis=-1)
+        queries, gate = mx.split(
+            q_out.reshape(1, T, attn.num_attention_heads, -1), 2, axis=-1
+        )
+        gate = gate.reshape(1, T, -1)
+        queries = attn.q_norm(queries).transpose(0, 2, 1, 3)
+        keys = attn.k_norm(
+            k_raw.reshape(1, T, attn.num_key_value_heads, -1)
+        ).transpose(0, 2, 1, 3)
+        values = v_raw.reshape(1, T, attn.num_key_value_heads, -1).transpose(0, 2, 1, 3)
+        return xs, queries, gate, keys, values
+
+    def _inline_fa_post(x_res, attn_out, gate, fa_lyr):
+        attn = fa_lyr.self_attn
+        flat = attn_out.transpose(0, 2, 1, 3).reshape(1, T, -1)
+        h = x_res + attn.o_proj(flat * mx.sigmoid(gate))
+        return h + fa_lyr.mlp(fa_lyr.post_attention_layernorm(h))
+
+    g0, fa0_idx, fa0_lyr = segments[0]
+
+    @mx.compile
+    def _first_seg(toks, *flat_states):
+        xs = backbone.embed_tokens(toks[None])
+        xs, out_states, tapes = _inline_gdn(xs, g0, flat_states)
+        x_res, q, gate, k_fa, v_fa = _inline_fa_pre(xs, fa0_lyr)
+        return (x_res, q, gate, k_fa, v_fa, *out_states, *tapes)
+
+    mid_segs = []
+    for seg_i in range(1, len(segments)):
+        prev_fa_lyr = segments[seg_i - 1][2]
+        glist, fa_idx, fa_lyr = segments[seg_i]
+
+        def _make_mid(p_fa, gl, c_fa):
+            @mx.compile
+            def _mid(x_res, attn_out, gate, *flat_states):
+                xs = _inline_fa_post(x_res, attn_out, gate, p_fa)
+                xs, out_states, tapes = _inline_gdn(xs, gl, flat_states)
+                nx_res, q, ngate, k_fa, v_fa = _inline_fa_pre(xs, c_fa)
+                return (nx_res, q, ngate, k_fa, v_fa, *out_states, *tapes)
+
+            return _mid
+
+        mid_segs.append((glist, fa_idx, fa_lyr, _make_mid(prev_fa_lyr, glist, fa_lyr)))
+
+    last_fa_lyr = segments[-1][2]
+
+    @mx.compile
+    def _tail_seg(x_res, attn_out, gate, *flat_states):
+        xs = _inline_fa_post(x_res, attn_out, gate, last_fa_lyr)
+        xs, out_states, tapes = _inline_gdn(xs, tail_linear, flat_states)
+        h_norm = backbone.norm(xs)
+        logits = (
+            backbone.embed_tokens.as_linear(h_norm)
+            if tie_embeddings
+            else language_model.lm_head(h_norm)
+        )
+        if record_tapes:
+            return (h_norm, mx.argmax(logits[0], axis=-1), *out_states, *tapes)
+        return (mx.argmax(logits[:, 0, :], axis=-1), *out_states)
+
+    linear_indices = tuple(
+        li for glist, _, _ in segments for li, _ in glist
+    ) + tuple(li for li, _ in tail_linear)
+
+    def _unpack_gdn(res, start_idx, glist, prev_rs, cache, to_eval):
+        n_g = len(glist)
+        tape_base = start_idx + 2 * n_g
+        for k, (li, _) in enumerate(glist):
+            c = cache[li]
+            new_rs = res[start_idx + 2 * k]
+            new_cs = res[start_idx + 2 * k + 1]
+            c[1] = new_rs
+            c[0] = new_cs
+            if record_tapes:
+                tb = tape_base + 6 * k
+                conv_in, q, k_t, v, a, b = res[tb : tb + 6]
+                c.conv_input = conv_in
+                c.gdn_inputs = (q, k_t, v, a, b, prev_rs[k])
+                to_eval.extend((new_rs, new_cs, conv_in, q, k_t, v, a, b))
+            c.advance(T)
+
+    def _run_step(toks, cache):
+        for li in linear_indices:
+            c = cache[li]
+            if c[0] is None or c[1] is None:
+                return None
+        to_eval = []
+        flat0, prev0 = [], []
+        for li, _ in g0:
+            c = cache[li]
+            prev0.append(c[1])
+            flat0.append(c[1])
+            flat0.append(c[0])
+        res = _first_seg(toks, *flat0)
+        x_res, q, gate, k_fa, v_fa = res[0], res[1], res[2], res[3], res[4]
+        _unpack_gdn(res, 5, g0, prev0, cache, to_eval)
+
+        fa_mask = None if T == 1 else create_attention_mask(x_res, cache[fa0_idx])
+
+        fa_c = cache[fa0_idx]
+        attn = fa0_lyr.self_attn
+        off = fa_c.offset
+        q = attn.rope(q, offset=off)
+        k_fa = attn.rope(k_fa, offset=off)
+        k_fa, v_fa = fa_c.update_and_fetch(k_fa, v_fa)
+        attn_out = scaled_dot_product_attention(
+            q, k_fa, v_fa, cache=fa_c, scale=attn.scale, mask=fa_mask
+        )
+
+        for glist, fa_idx, fa_lyr, mid_fn in mid_segs:
+            flat, prev_rs = [], []
+            for li, _ in glist:
+                c = cache[li]
+                prev_rs.append(c[1])
+                flat.append(c[1])
+                flat.append(c[0])
+            res = mid_fn(x_res, attn_out, gate, *flat)
+            x_res, q, gate, k_fa, v_fa = res[0], res[1], res[2], res[3], res[4]
+            _unpack_gdn(res, 5, glist, prev_rs, cache, to_eval)
+            fa_c = cache[fa_idx]
+            attn = fa_lyr.self_attn
+            off = fa_c.offset
+            q = attn.rope(q, offset=off)
+            k_fa = attn.rope(k_fa, offset=off)
+            k_fa, v_fa = fa_c.update_and_fetch(k_fa, v_fa)
+            attn_out = scaled_dot_product_attention(
+                q, k_fa, v_fa, cache=fa_c, scale=attn.scale, mask=fa_mask
+            )
+
+        t_flat, t_prev = [], []
+        for li, _ in tail_linear:
+            c = cache[li]
+            t_prev.append(c[1])
+            t_flat.append(c[1])
+            t_flat.append(c[0])
+        res = _tail_seg(x_res, attn_out, gate, *t_flat)
+        if record_tapes:
+            _unpack_gdn(res, 2, tail_linear, t_prev, cache, to_eval)
+            return res[0], res[1], to_eval
+        _unpack_gdn(res, 1, tail_linear, t_prev, cache, to_eval)
+        return res[0]
+
+    return _run_step
+
+
+def _build_compiled_verify_step(language_model, T: int):
+    if T < 2:
+        return None
+    return _build_compiled_step(language_model, T, record_tapes=True)
+
+
+def _get_compiled_verify_step(language_model, T: int):
+    table = getattr(language_model, "_compiled_verify_steps", None)
+    if table is None:
+        table = {}
+        language_model._compiled_verify_steps = table
+    if T not in table:
+        table[T] = _build_compiled_verify_step(language_model, T)
+    return table[T]
+
+
+def speculative_generate_step(
+    prompt: mx.array,
+    model: nn.Module,
+    *,
+    max_tokens: int = 256,
+    sampler: Optional[Callable[[mx.array], mx.array]] = None,
+    logits_processors: Optional[List[Callable[[mx.array, mx.array], mx.array]]] = None,
+    max_kv_size: Optional[int] = None,
+    prompt_cache: Optional[Any] = None,
+    prefill_step_size: int = 2048,
+    prompt_progress_callback: Optional[Callable[[int, int], None]] = None,
+    input_embeddings: Optional[mx.array] = None,
+    clear_cache_interval: int = 0,
+    mtp_cache: Optional[KVCache] = None,
+    mtp_last_hidden: Optional[mx.array] = None,
+    num_draft_tokens: Optional[int] = None,
+    eos_token_id: Optional[int] = None,
+    profile_phases: bool = False,
+) -> Generator[Tuple[int, Optional[mx.array]], None, None]:
+    mtp: Optional[ThinkerMTP] = getattr(model, "mtp", None)
+    if (
+        mtp is None
+        or not _is_greedy_sampler(sampler)
+        or logits_processors
+        or max_tokens <= 1
+    ):
+        yield from fast_generate_step(
+            prompt,
+            model,
+            max_tokens=max_tokens,
+            sampler=sampler,
+            logits_processors=logits_processors,
+            max_kv_size=max_kv_size,
+            prompt_cache=prompt_cache,
+            prefill_step_size=prefill_step_size,
+            prompt_progress_callback=prompt_progress_callback,
+            input_embeddings=input_embeddings,
+            clear_cache_interval=clear_cache_interval,
+        )
+        return
+
+    if not isinstance(prompt, mx.array):
+        prompt = mx.array(prompt)
+    if input_embeddings is not None:
+        if len(prompt) and len(prompt) != len(input_embeddings):
+            raise ValueError("prompt and input_embeddings must have the same length.")
+    elif not len(prompt):
+        raise ValueError("Either input_embeddings or prompt must be provided.")
+
+    if prompt_cache is None:
+        prompt_cache = model.make_cache()
+    if mtp_cache is None:
+        mtp_cache = KVCache()
+        mtp_last_hidden = None
+
+    prompt_progress_callback = prompt_progress_callback or (lambda *_: None)
+    backbone = model.model
+    tie_embeddings = bool(getattr(getattr(model, "args", None), "tie_word_embeddings", False))
+    eos_id = (
+        eos_token_id
+        if eos_token_id is not None
+        else getattr(model, "_eos_token_id", None)
+    )
+    draft_k = int(
+        num_draft_tokens
+        if num_draft_tokens is not None
+        else getattr(model, "_mtp_draft_k", 2)
+    )
+    draft_k = max(1, draft_k)
+
+    def _full_logits(h: mx.array) -> mx.array:
+        return (
+            backbone.embed_tokens.as_linear(h) if tie_embeddings else model.lm_head(h)
+        )
+
+    draft_argmax = getattr(mtp, "_compiled_draft_argmax", None)
+    if draft_argmax is None:
+        if mtp.draft_head is not None and mtp.draft_token_ids is not None:
+            d_head = mtp.draft_head
+            d_ids = mtp.draft_token_ids
+
+            @mx.compile
+            def _draft_arg(h: mx.array) -> mx.array:
+                idx = mx.argmax(d_head(h)[:, 0, :], axis=-1)
+                return d_ids[idx]
+
+            draft_argmax = _draft_arg
+        else:
+
+            @mx.compile
+            def _draft_arg(h: mx.array) -> mx.array:
+                return mx.argmax(_full_logits(h)[:, 0, :], axis=-1)
+
+            draft_argmax = _draft_arg
+        mtp._compiled_draft_argmax = draft_argmax
+
+    compiled_t1 = getattr(model, "_compiled_decode_step", None)
+    stats = {
+        "proposed_tokens": 0,
+        "accepted_tokens": 0,
+        "verification_steps": 0,
+        "draft_k": draft_k,
+        "shortlist_size": (
+            int(mtp.draft_token_ids.shape[0])
+            if mtp.draft_token_ids is not None
+            else int(model.args.vocab_size)
+        ),
+        "draft_ms": 0.0,
+        "verify_ms": 0.0,
+        "rollback_ms": 0.0,
+        "extend_ms": 0.0,
+    }
+
+    total = len(input_embeddings) if input_embeddings is not None else len(prompt)
+    processed = 0
+    prompt_progress_callback(processed, total)
+    last_h = mtp_last_hidden
+
+    with mx.stream(generation_stream):
+        while total - processed > prefill_step_size:
+            count = min(prefill_step_size, total - processed - 1)
+            if input_embeddings is not None:
+                chunk_emb = input_embeddings[:count][None]
+                input_embeddings = input_embeddings[count:]
+                if len(prompt):
+                    prompt = prompt[count:]
+            else:
+                chunk_emb = backbone.embed_tokens(prompt[:count][None])
+                prompt = prompt[count:]
+            chunk_hid = backbone(None, cache=prompt_cache, input_embeddings=chunk_emb)
+            last_h = _advance_mtp_cache(mtp, mtp_cache, last_h, chunk_emb, chunk_hid)
+            mx.eval([c.state for c in prompt_cache], mtp_cache.state, last_h)
+            processed += count
+            prompt_progress_callback(processed, total)
+            mx.clear_cache()
+
+        final_emb = (
+            input_embeddings[None]
+            if input_embeddings is not None
+            else backbone.embed_tokens(prompt[None])
+        )
+        final_hid = backbone(None, cache=prompt_cache, input_embeddings=final_emb)
+        first_tok_arr = mx.argmax(_full_logits(final_hid[:, -1:, :])[:, 0, :], axis=-1)
+        mx.eval(first_tok_arr, final_hid, [c.state for c in prompt_cache])
+
+    current = int(first_tok_arr.item())
+    prompt_progress_callback(total, total)
+    emitted = 1
+    yield current, None
+    if emitted >= max_tokens or (eos_id is not None and current == eos_id):
+        model._last_mtp_stats = stats
+        return
+
+    with mx.stream(generation_stream):
+        last_h = _advance_mtp_cache(mtp, mtp_cache, last_h, final_emb, final_hid)
+        cur_emb = backbone.embed_tokens(mx.array([[current]], dtype=mx.int32))
+        draft_hidden = mtp(cur_emb, last_h, mtp_cache)[:, -1:, :]
+        prefetched_p0 = None if profile_phases else draft_argmax(draft_hidden)
+
+    try:
+        while emitted < max_tokens:
+            count = min(draft_k, max_tokens - emitted - 1)
+            if count <= 0:
+                with mx.stream(generation_stream):
+                    cur_arr = mx.array([current], dtype=mx.int32)
+                    tok_arr = (
+                        compiled_t1(cur_arr, prompt_cache)
+                        if compiled_t1 is not None
+                        else None
+                    )
+                    if tok_arr is None:
+                        h = backbone(cur_arr[None], cache=prompt_cache)[:, -1:, :]
+                        tok_arr = mx.argmax(_full_logits(h)[:, 0, :], axis=-1)
+                    mx.eval(tok_arr)
+                tok = int(tok_arr.item())
+                emitted += 1
+                yield tok, None
+                break
+
+            with mx.stream(generation_stream):
+                draft_base = mtp_cache.offset
+                t_d0 = time.perf_counter() if profile_phases else 0.0
+                prop_arrs = []
+                d_cur = draft_hidden
+                for j in range(count):
+                    p_arr = (
+                        prefetched_p0
+                        if (j == 0 and prefetched_p0 is not None)
+                        else draft_argmax(d_cur)
+                    )
+                    prop_arrs.append(p_arr)
+                    if j + 1 < count:
+                        d_cur = mtp(
+                            backbone.embed_tokens(p_arr.reshape(1, 1)),
+                            d_cur,
+                            mtp_cache,
+                        )[:, -1:, :]
+                prefetched_p0 = None
+                verify_ids = mx.concatenate(
+                    [mx.array([current], dtype=mx.int32), *prop_arrs], axis=0
+                )
+                if profile_phases:
+                    mx.eval(verify_ids)
+                    mx.synchronize()
+                    stats["draft_ms"] += (time.perf_counter() - t_d0) * 1000.0
+
+                t_v0 = time.perf_counter() if profile_phases else 0.0
+                T = count + 1
+                verify_fn = _get_compiled_verify_step(model, T)
+                compiled_res = (
+                    verify_fn(verify_ids, prompt_cache) if verify_fn is not None else None
+                )
+                if compiled_res is not None:
+                    hidden_ver, preds_arr, eval_list = compiled_res
+                else:
+                    for lyr, c in zip(backbone.layers, prompt_cache):
+                        if getattr(lyr, "is_linear", False):
+                            c.recording = True
+                    hidden_ver = backbone(verify_ids[None], cache=prompt_cache)
+                    preds_arr = mx.argmax(_full_logits(hidden_ver)[0], axis=-1)
+                    eval_list = [c.state for c in prompt_cache]
+
+                mx.eval(verify_ids, preds_arr, hidden_ver, *eval_list)
+                if profile_phases:
+                    mx.synchronize()
+                    stats["verify_ms"] += (time.perf_counter() - t_v0) * 1000.0
+
+                proposals = verify_ids[1:].tolist()
+                preds = preds_arr.tolist()
+                accepted = 0
+                for prop, pred in zip(proposals, preds):
+                    if prop != pred:
+                        break
+                    accepted += 1
+                    if eos_id is not None and pred == eos_id:
+                        break
+                keep = accepted + 1
+                rejected = count - accepted
+                output = preds[:keep]
+
+                t_r0 = time.perf_counter() if profile_phases else 0.0
+                finish_verification(
+                    backbone.layers,
+                    prompt_cache,
+                    keep=keep,
+                    rejected=rejected,
+                    sync=profile_phases,
+                )
+                if profile_phases:
+                    mx.synchronize()
+                    stats["rollback_ms"] += (time.perf_counter() - t_r0) * 1000.0
+
+                stats["proposed_tokens"] += count
+                stats["accepted_tokens"] += accepted
+                stats["verification_steps"] += 1
+
+                stop_after = (emitted + keep >= max_tokens) or (
+                    eos_id is not None and eos_id in output
+                )
+                if not stop_after:
+                    t_e0 = time.perf_counter() if profile_phases else 0.0
+                    mtp_cache.trim(mtp_cache.offset - draft_base)
+                    out_emb = backbone.embed_tokens(mx.array([output], dtype=mx.int32))
+                    draft_hidden = mtp(
+                        out_emb, hidden_ver[:, :keep, :], mtp_cache, last_only=True
+                    )
+                    if profile_phases:
+                        mx.eval(draft_hidden, mtp_cache.state)
+                        mx.synchronize()
+                        stats["extend_ms"] += (time.perf_counter() - t_e0) * 1000.0
+                    else:
+                        prefetched_p0 = draft_argmax(draft_hidden)
+                        mx.async_eval(draft_hidden, prefetched_p0, mtp_cache.state)
+
+            for tok in output:
+                current = tok
+                emitted += 1
+                yield tok, None
+                if (eos_id is not None and tok == eos_id) or emitted >= max_tokens:
+                    return
+            if clear_cache_interval > 0 and emitted % clear_cache_interval == 0:
+                mx.clear_cache()
+    finally:
+        for lyr, c in zip(backbone.layers, prompt_cache):
+            if getattr(lyr, "is_linear", False) and hasattr(c, "clear_tape"):
+                c.clear_tape()
+        prop_n = stats["proposed_tokens"]
+        steps_n = stats["verification_steps"]
+        stats["acceptance_rate"] = round(stats["accepted_tokens"] / prop_n, 4) if prop_n else 0.0
+        stats["mean_tokens_per_round"] = (
+            round((stats["accepted_tokens"] + steps_n) / steps_n, 3) if steps_n else 0.0
+        )
+        for k in ("draft_ms", "verify_ms", "rollback_ms", "extend_ms"):
+            stats[k] = round(stats[k], 2)
+        model._last_mtp_stats = stats
+
+
 def _shared_suffix_prefix(model, suffix: list[int]) -> list[int]:
     if len(suffix) <= 1 or not hasattr(model, "_continuation"):
         return []
@@ -739,6 +1623,11 @@ class FastThinkerSession:
         self._detokenizer = StreamingDetokenizer(model.tokenizer)
         self._audio_cache = model.audio_encoder.make_cache()
         self._cache = model.language_model.make_cache()
+        self._mtp_cache = (
+            KVCache() if getattr(model.language_model, "mtp", None) is not None else None
+        )
+        self._mtp_last_hidden = None
+        self._mtp_context = None
         self._queue = SimpleQueue()
         self._closed = False
         self._pcm = np.empty(0, dtype=np.float32)
@@ -766,8 +1655,20 @@ class FastThinkerSession:
         if self._closed or self.prompt_tokens != 0 or not self.prefix:
             return False
         lm = self.model.language_model.model
-        lm(mx.array([self.prefix]), cache=self._cache)
-        mx.eval([state.state for state in self._cache])
+        mtp = getattr(self.model.language_model, "mtp", None)
+        emb = lm.embed_tokens(mx.array([self.prefix]))
+        hidden = lm(None, input_embeddings=emb, cache=self._cache)
+        if mtp is not None and self._mtp_cache is not None:
+            self._mtp_last_hidden = _advance_mtp_cache(
+                mtp, self._mtp_cache, self._mtp_last_hidden, emb, hidden
+            )
+            mx.eval(
+                [state.state for state in self._cache],
+                self._mtp_cache.state,
+                self._mtp_last_hidden,
+            )
+        else:
+            mx.eval([state.state for state in self._cache])
         self.prompt_tokens = len(self.prefix)
         return True
 
@@ -782,7 +1683,9 @@ class FastThinkerSession:
         prefix_tokens: list[int],
         extra_tokens: Optional[list[int]] = None,
         cache=None,
-    ) -> mx.array:
+        mtp_cache=None,
+        mtp_last_hidden=None,
+    ):
         lm = self.model.language_model.model
         parts = []
         target_dtype = audio_embeddings.dtype
@@ -795,18 +1698,32 @@ class FastThinkerSession:
             extra_emb = lm.embed_tokens(mx.array([extra_tokens]))
             parts.append(extra_emb.astype(target_dtype))
         combined = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
+        new_last_h = mtp_last_hidden
         if cache is not None:
-            lm(None, input_embeddings=combined, cache=cache)
-            mx.eval([state.state for state in cache])
-        return combined
+            hidden = lm(None, input_embeddings=combined, cache=cache)
+            mtp = getattr(self.model.language_model, "mtp", None)
+            if mtp is not None and mtp_cache is not None:
+                new_last_h = _advance_mtp_cache(
+                    mtp, mtp_cache, mtp_last_hidden, combined, hidden
+                )
+                mx.eval(
+                    [state.state for state in cache],
+                    mtp_cache.state,
+                    new_last_h,
+                )
+            else:
+                mx.eval([state.state for state in cache])
+        return combined, new_last_h
 
     def _prefill(self, pcm):
         embeddings = self._encode_audio(pcm, self._audio_cache)
-        combined = self._prefill_embeddings(
+        combined, self._mtp_last_hidden = self._prefill_embeddings(
             embeddings,
             include_prefix=(self.prompt_tokens == 0),
             prefix_tokens=self.prefix,
             cache=self._cache,
+            mtp_cache=self._mtp_cache,
+            mtp_last_hidden=self._mtp_last_hidden,
         )
         self.prompt_tokens += combined.shape[1]
 
@@ -843,7 +1760,7 @@ class FastThinkerSession:
         multiple = self.model.config.fish_audio_frontend["pad_multiple"]
         tail_pcm = np.pad(pcm, (0, -len(pcm) % multiple))
         tail_emb = self._encode_audio(tail_pcm, self._audio_cache)
-        combined = self._prefill_embeddings(
+        combined, _ = self._prefill_embeddings(
             tail_emb,
             include_prefix=(self.prompt_tokens == 0),
             prefix_tokens=self.prefix,
@@ -853,14 +1770,27 @@ class FastThinkerSession:
         self._pcm = None
         self._audio_cache = None
         self.prompt_tokens += combined.shape[1]
-        self._decoder = fast_generate_step(
-            mx.array([], dtype=mx.int32),
-            self.model.language_model,
-            prompt_cache=self._cache,
-            sampler=self.sampler,
-            max_tokens=self.max_tokens,
-            input_embeddings=combined[0],
-        )
+        if getattr(self.model.language_model, "mtp", None) is not None and self._mtp_cache is not None:
+            self._decoder = speculative_generate_step(
+                mx.array([], dtype=mx.int32),
+                self.model.language_model,
+                prompt_cache=self._cache,
+                sampler=self.sampler,
+                max_tokens=self.max_tokens,
+                input_embeddings=combined[0],
+                mtp_cache=self._mtp_cache,
+                mtp_last_hidden=self._mtp_last_hidden,
+                eos_token_id=self.model.config.eos_token_id,
+            )
+        else:
+            self._decoder = fast_generate_step(
+                mx.array([], dtype=mx.int32),
+                self.model.language_model,
+                prompt_cache=self._cache,
+                sampler=self.sampler,
+                max_tokens=self.max_tokens,
+                input_embeddings=combined[0],
+            )
 
     def draft(self):
         if self._closed:
@@ -877,6 +1807,10 @@ class FastThinkerSession:
         branch.prompt_tokens = self.prompt_tokens
         branch._pcm = self._pcm
         branch._cache = deepcopy(self._cache)
+        branch._mtp_cache = (
+            deepcopy(self._mtp_cache) if self._mtp_cache is not None else None
+        )
+        branch._mtp_last_hidden = self._mtp_last_hidden
         branch._audio_cache = deepcopy(self._audio_cache)
         branch._closed = True
 
@@ -892,32 +1826,56 @@ class FastThinkerSession:
                 pcm.copy(),
                 branch.prompt_tokens,
                 list(branch.prefix),
+                deepcopy(branch._mtp_cache) if branch._mtp_cache is not None else None,
+                branch._mtp_last_hidden,
             )
 
         multiple = self.model.config.fish_audio_frontend["pad_multiple"]
         tail_pcm = np.pad(pcm, (0, -len(pcm) % multiple))
         tail_emb = branch._encode_audio(tail_pcm, branch._audio_cache)
-        combined = branch._prefill_embeddings(
+        combined, branch._mtp_last_hidden = branch._prefill_embeddings(
             tail_emb,
             include_prefix=(branch.prompt_tokens == 0),
             prefix_tokens=branch.prefix,
             extra_tokens=shared or None,
             cache=branch._cache,
+            mtp_cache=branch._mtp_cache,
+            mtp_last_hidden=branch._mtp_last_hidden,
         )
         branch._pcm = None
         branch._audio_cache = None
         branch._context = deepcopy(branch._cache)
+        branch._mtp_context = (
+            (deepcopy(branch._mtp_cache), branch._mtp_last_hidden)
+            if branch._mtp_cache is not None
+            else None
+        )
         branch._shared_prefix = shared
 
         remaining_suffix = branch.suffix[len(shared) :]
         branch.prompt_tokens += combined.shape[1] + len(remaining_suffix)
-        branch._decoder = fast_generate_step(
-            mx.array(remaining_suffix),
-            self.model.language_model,
-            prompt_cache=branch._cache,
-            sampler=branch.sampler,
-            max_tokens=branch.max_tokens,
-        )
+        if (
+            getattr(self.model.language_model, "mtp", None) is not None
+            and branch._mtp_cache is not None
+        ):
+            branch._decoder = speculative_generate_step(
+                mx.array(remaining_suffix),
+                self.model.language_model,
+                prompt_cache=branch._cache,
+                sampler=branch.sampler,
+                max_tokens=branch.max_tokens,
+                mtp_cache=branch._mtp_cache,
+                mtp_last_hidden=branch._mtp_last_hidden,
+                eos_token_id=self.model.config.eos_token_id,
+            )
+        else:
+            branch._decoder = fast_generate_step(
+                mx.array(remaining_suffix),
+                self.model.language_model,
+                prompt_cache=branch._cache,
+                sampler=branch.sampler,
+                max_tokens=branch.max_tokens,
+            )
         return branch
 
     def next_turn(self, spoken):
@@ -927,30 +1885,50 @@ class FastThinkerSession:
         shared = self._shared_prefix
         fallback = self._fallback_state
         self._fallback_state = None
+        next_mtp_cache = None
+        next_mtp_last_h = None
 
         if shared and cont[: len(shared)] == shared:
             next_prefix = cont[len(shared) :]
             next_cache = self._context
             self._context = None
+            if self._mtp_context is not None:
+                next_mtp_cache, next_mtp_last_h = self._mtp_context
+                self._mtp_context = None
         elif shared and fallback is not None:
-            pre_cache, pre_audio_cache, tail_pcm, pre_prompt_tokens, pre_prefix = fallback
+            (
+                pre_cache,
+                pre_audio_cache,
+                tail_pcm,
+                pre_prompt_tokens,
+                pre_prefix,
+                pre_mtp_cache,
+                pre_mtp_last_h,
+            ) = fallback
             multiple = self.model.config.fish_audio_frontend["pad_multiple"]
             padded = np.pad(tail_pcm, (0, -len(tail_pcm) % multiple))
             tail_emb = self._encode_audio(padded, pre_audio_cache)
-            self._prefill_embeddings(
+            _, next_mtp_last_h = self._prefill_embeddings(
                 tail_emb,
                 include_prefix=(pre_prompt_tokens == 0),
                 prefix_tokens=pre_prefix,
                 extra_tokens=None,
                 cache=pre_cache,
+                mtp_cache=pre_mtp_cache,
+                mtp_last_hidden=pre_mtp_last_h,
             )
             next_prefix = cont
             next_cache = pre_cache
+            next_mtp_cache = pre_mtp_cache
             self._context = None
+            self._mtp_context = None
         else:
             next_prefix = cont
             next_cache = self._context
             self._context = None
+            if self._mtp_context is not None:
+                next_mtp_cache, next_mtp_last_h = self._mtp_context
+                self._mtp_context = None
 
         session = FastThinkerSession(
             self.model,
@@ -961,6 +1939,9 @@ class FastThinkerSession:
             self.enable_thinking,
         )
         session._cache = next_cache
+        if next_mtp_cache is not None:
+            session._mtp_cache = next_mtp_cache
+            session._mtp_last_hidden = next_mtp_last_h
         return session
 
     def cancel(self):
@@ -1091,128 +2072,7 @@ def _optimize_audio_encoder(
 
 
 def _build_compiled_decode_step(language_model):
-    backbone = getattr(language_model, "model", None)
-    layers = getattr(backbone, "layers", None)
-    if backbone is None or not layers:
-        return None
-    tie_embeddings = bool(
-        getattr(getattr(language_model, "args", None), "tie_word_embeddings", False)
-    )
-    if not tie_embeddings and not hasattr(language_model, "lm_head"):
-        return None
-
-    segments = []
-    cur = []
-    for idx, lyr in enumerate(layers):
-        if getattr(lyr, "is_linear", False):
-            cur.append((idx, lyr))
-        else:
-            segments.append((tuple(cur), idx, lyr))
-            cur = []
-    tail_linear = tuple(cur)
-    if not segments:
-        return None
-
-    def _compile_linear_group(glist):
-        if not glist:
-            return None
-
-        @mx.compile
-        def _run(x, *flat_states):
-            xs = x
-            out_states = []
-            for k, (_, lyr) in enumerate(glist):
-                rs = flat_states[2 * k]
-                cs = flat_states[2 * k + 1]
-                h_in = lyr.input_layernorm(xs)
-                gdn = lyr.linear_attn
-                qkv = gdn.in_proj_qkv(h_in)
-                z = gdn.in_proj_z(h_in).reshape(1, 1, gdn.num_v_heads, gdn.head_v_dim)
-                b = gdn.in_proj_b(h_in)
-                a = gdn.in_proj_a(h_in)
-                conv_in = mx.concatenate([cs, qkv], axis=1)
-                new_cs = conv_in[:, -(gdn.conv_kernel_size - 1) :, :]
-                conv_out = nn.silu(gdn.conv1d(conv_in))
-                q, k_t, v = mx.split(
-                    conv_out, [gdn.key_dim, 2 * gdn.key_dim], axis=-1
-                )
-                q = q.reshape(1, 1, gdn.num_k_heads, gdn.head_k_dim)
-                k_t = k_t.reshape(1, 1, gdn.num_k_heads, gdn.head_k_dim)
-                v = v.reshape(1, 1, gdn.num_v_heads, gdn.head_v_dim)
-                q, k_t = gdn._norm_qk(q, k_t)
-                y, new_rs = _fast_gated_delta_update(
-                    q, k_t, v, a, b, gdn.A_log, gdn.dt_bias, rs, None, use_kernel=True
-                )
-                r = gdn.out_proj(gdn.norm(y, z).reshape(1, 1, -1))
-                h = xs + r
-                xs = h + lyr.mlp(lyr.post_attention_layernorm(h))
-                out_states.append(new_rs)
-                out_states.append(new_cs)
-            return (xs, *out_states)
-
-        return _run
-
-    compiled_segments = [
-        (glist, fa_idx, fa_lyr, _compile_linear_group(glist))
-        for glist, fa_idx, fa_lyr in segments
-    ]
-    compiled_tail = _compile_linear_group(tail_linear)
-
-    @mx.compile
-    def _embed(tok):
-        return backbone.embed_tokens(tok[None])
-
-    @mx.compile
-    def _head_argmax(h):
-        h = backbone.norm(h)
-        logits = (
-            backbone.embed_tokens.as_linear(h)
-            if tie_embeddings
-            else language_model.lm_head(h)
-        )
-        return mx.argmax(logits[:, 0, :], axis=-1)
-
-    linear_indices = tuple(
-        li for glist, _, _, _ in compiled_segments for li, _ in glist
-    ) + tuple(li for li, _ in tail_linear)
-
-    def _step_t1(tok, cache):
-        for li in linear_indices:
-            c = cache[li]
-            if c[0] is None or c[1] is None:
-                return None
-        x = _embed(tok)
-        for glist, fa_idx, fa_lyr, seg_fn in compiled_segments:
-            if seg_fn is not None:
-                flat = []
-                for li, _ in glist:
-                    c = cache[li]
-                    flat.append(c[1])
-                    flat.append(c[0])
-                res = seg_fn(x, *flat)
-                x = res[0]
-                for k, (li, _) in enumerate(glist):
-                    c = cache[li]
-                    c[1] = res[1 + 2 * k]
-                    c[0] = res[2 + 2 * k]
-                    c.advance(1)
-            x = fa_lyr(x, mask=None, cache=cache[fa_idx])
-        if compiled_tail is not None:
-            flat = []
-            for li, _ in tail_linear:
-                c = cache[li]
-                flat.append(c[1])
-                flat.append(c[0])
-            res = compiled_tail(x, *flat)
-            x = res[0]
-            for k, (li, _) in enumerate(tail_linear):
-                c = cache[li]
-                c[1] = res[1 + 2 * k]
-                c[0] = res[2 + 2 * k]
-                c.advance(1)
-        return _head_argmax(x)
-
-    return _step_t1
+    return _build_compiled_step(language_model, 1, record_tapes=False)
 
 
 def _optimize_language_model(language_model) -> None:
@@ -1256,6 +2116,11 @@ def _optimize_language_model(language_model) -> None:
                 mlp.__class__ = _FastQwen3NextMLP
 
     language_model._compiled_decode_step = _build_compiled_decode_step(language_model)
+    language_model._compiled_verify_steps = {}
+    language_model.make_cache = MethodType(
+        lambda lm: [GDNCache() if lyr.is_linear else KVCache() for lyr in lm.layers],
+        language_model,
+    )
 
 
 def _fast_create_streaming_session(
@@ -1282,15 +2147,45 @@ def _fast_create_streaming_session(
     )
 
 
-def optimize_thinker(thinker, audio_encoder_bits: int = 4):
+def optimize_thinker(
+    thinker,
+    audio_encoder_bits: int = 4,
+    *,
+    mtp_cache_dir: Optional[Path | str] = None,
+    mtp_draft_k: int = 1,
+    mtp_shortlist: bool = True,
+):
     """Apply verified Splash/oMLX optimizations to a loaded fish_omni Thinker model."""
     if getattr(thinker, "_thinker_engine_optimized", False):
         return thinker
 
     _optimize_audio_encoder(thinker.audio_encoder, audio_encoder_bits)
     _optimize_language_model(thinker.language_model)
+    thinker.language_model._eos_token_id = getattr(
+        thinker.config, "eos_token_id", 248046
+    )
+
+    if mtp_cache_dir is not None:
+        try:
+            import mtp_weights
+
+            mtp_dir = Path(mtp_cache_dir) / "thinker-mtp"
+            if mtp_weights.mtp_cache_usable(mtp_dir, mtp_weights.mtp_cache_key()):
+                load_thinker_mtp(thinker.language_model, mtp_dir, draft_k=mtp_draft_k)
+                if mtp_shortlist and getattr(thinker, "tokenizer", None) is not None:
+                    attach_draft_shortlist(
+                        thinker.language_model,
+                        thinker.tokenizer,
+                        n_ascii=40000,
+                        n_cjk=55328,
+                        eos_token_id=thinker.language_model._eos_token_id,
+                        cache_path=mtp_dir / "shortlist_a40k_c55k.npy",
+                    )
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            print(f"跳过 Thinker MTP 加速，使用编译单步解码。{exc}")
 
     thinker.fast_generate_step = fast_generate_step
+    thinker.speculative_generate_step = speculative_generate_step
     thinker.create_streaming_session = MethodType(
         _fast_create_streaming_session, thinker
     )

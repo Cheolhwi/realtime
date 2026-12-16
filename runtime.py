@@ -201,8 +201,6 @@ class Mic:
 
 
 class PhraseCache:
-    """LRU of completed short TTS phrases with optional atomic SSD persistence."""
-
     def __init__(
         self,
         budget=24 * 1024**2,
@@ -224,7 +222,7 @@ class PhraseCache:
             if not root.is_symlink():
                 try:
                     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    if not root.is_symlink() and root.is_dir():
+                    if root.is_dir():
                         self.directory = root
                         self._cleanup_temps()
                 except OSError:

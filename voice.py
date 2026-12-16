@@ -197,7 +197,11 @@ def load_all(args):
         cache_dir.mkdir(mode=0o700, exist_ok=True)
 
     started = time.monotonic()
-    thinker = thinker_engine.optimize_thinker(_load_thinker(src, args, key), audio_encoder_bits=4)
+    thinker = thinker_engine.optimize_thinker(
+        _load_thinker(src, args, key),
+        audio_encoder_bits=4,
+        mtp_cache_dir=cache_dir,
+    )
     atd = atd_engine.load_and_optimize_atd(
         atd_dir,
         cache_dir=cache_dir,
