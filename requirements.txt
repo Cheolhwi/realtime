@@ -1,0 +1,7 @@
+mlx-audio[sts,stt]==0.6.11
+mlx-lm==0.32.2
+mlx>=0.32.4,<0.33
+huggingface-hub>=1.0,<3
+sounddevice>=0.5.3
+numpy>=1.26.4
+socksio==1.0.0

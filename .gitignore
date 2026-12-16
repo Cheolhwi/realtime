@@ -1,0 +1,9 @@
+.venv/
+models/
+cache/
+.before-aec/
+.managed-env
+.run.lock
+__pycache__/
+*.pyc
+.DS_Store
