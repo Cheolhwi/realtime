@@ -2088,14 +2088,15 @@ def load_s2_optimized(
     target: Optional[Path] = None
     key: Optional[str] = None
 
+    key = s2_cache_key(
+        src,
+        slow_bits=slow_bits,
+        fast_bits=fast_bits,
+        fast_output_bits=out_bits,
+        group_size=group_size,
+    )
+
     if cache_dir is not None and needs_requant:
-        key = s2_cache_key(
-            src,
-            slow_bits=slow_bits,
-            fast_bits=fast_bits,
-            fast_output_bits=out_bits,
-            group_size=group_size,
-        )
         target = s2_cache_dir(cache_dir, slow_bits, fast_bits, out_bits)
         if _is_cache_usable(target, key):
             try:
@@ -2126,7 +2127,7 @@ def load_s2_optimized(
                 except OSError:
                     pass
 
-    return optimize_s2(
+    optimized = optimize_s2(
         model,
         slow_bits=slow_bits,
         fast_bits=fast_bits,
@@ -2140,3 +2141,5 @@ def load_s2_optimized(
         adaptive_chunking=adaptive_chunking,
         skip_requantize=True,
     )
+    optimized._s2_cache_key = key
+    return optimized

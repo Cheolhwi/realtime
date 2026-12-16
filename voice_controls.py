@@ -107,6 +107,7 @@ class VoiceControls:
 
     def switch(self, session, name):
         prompt = None
+        path = text = None
         if name != library.OFF:
             path, text = library.profile(name)
             stat = path.stat()
@@ -121,7 +122,8 @@ class VoiceControls:
         # Commit only after successful encoding and durable selection.
         library.remember(name)
         session.reference = prompt
-        session.phrases_lru = PhraseCache()
+        maker = getattr(session, "make_phrase_cache", None)
+        session.phrases_lru = maker(path, text) if maker is not None else PhraseCache()
         self.name = name
         console_event("switched", name=name)
         print(f"已切换音色 · {name}，下次启动沿用。")

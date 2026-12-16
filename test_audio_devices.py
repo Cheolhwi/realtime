@@ -91,6 +91,7 @@ class Routes(TestCase):
         self.assertEqual(events, ["refresh", "abort", "close"] * 3)
         calls = self.sd.Stream.call_args_list
         self.assertEqual([c.kwargs["device"] for c in calls], [(0, 0), (0, 1), (1, 1)])
+        self.assertEqual([c.kwargs["blocksize"] for c in calls], [441, 441, 441])
         processors = [c.kwargs["callback"].__self__.mic.processor for c in calls]
         self.assertEqual(len(set(map(id, processors))), 3)
         self.assertIs(self.session.input, history)
@@ -109,6 +110,14 @@ class Routes(TestCase):
         with self.assertRaises(KeyboardInterrupt):
             self.run_live([(1, 2)] * 3, ["--no-aec"])
         self.sd.Stream.assert_not_called()
+        self.assertEqual(
+            [c.kwargs["blocksize"] for c in self.sd.OutputStream.call_args_list],
+            [441, 441],
+        )
+        self.assertEqual(
+            [c.kwargs["blocksize"] for c in self.sd.InputStream.call_args_list],
+            [160, 160],
+        )
         for stream in outputs + inputs:
             stream.close.assert_called_once()
         for stream in outputs:

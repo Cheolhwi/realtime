@@ -225,7 +225,7 @@ class Studio:
                 opts.append("--no-aec")
             if not data.get("eager", True):
                 opts.append("--no-eager")
-            buffer = float(data.get("buffer", 0.25))
+            buffer = float(data.get("buffer", 0.09))
             if not math.isfinite(buffer) or not 0.05 <= buffer <= 0.5:
                 raise ValueError("缓冲时间应在 50 到 500 毫秒之间。")
             opts.extend(["--buffer", str(buffer)])
@@ -253,7 +253,7 @@ class Studio:
             pending="",
             aec=data.get("aec", True),
             eager=data.get("eager", True),
-            buffer=data.get("buffer", 0.25),
+            buffer=data.get("buffer", 0.09),
             pair=pair,
         )
         if not preview:

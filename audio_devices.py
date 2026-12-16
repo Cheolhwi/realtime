@@ -121,7 +121,7 @@ class AudioIO:
                 channels=1,
                 dtype="float32",
                 latency="low",
-                blocksize=rate // 50,
+                blocksize=rate // 100,
                 callback=callback,
             )
             stack.callback(stream.close)

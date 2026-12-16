@@ -430,7 +430,7 @@ $("confirmForm").onsubmit = (e) => {
 function readPrefs() {
   try {
     const p = JSON.parse(localStorage.getItem("rv-prefs") || "{}");
-    $("buffer").value = p.buffer ?? 250;
+    $("buffer").value = p.buffer ?? 90;
     $("eager").checked = p.eager ?? true;
     if (!state?.running) $("aec").checked = localStorage.getItem("rv-aec") !== "false";
   } catch {}
@@ -456,7 +456,7 @@ $("aec").onchange = () => {
 $("buffer").oninput = () => ($("ms").textContent = $("buffer").value + " ms");
 $("resetPrefs").onclick = () => {
   $("eager").checked = true;
-  $("buffer").value = 250;
+  $("buffer").value = 90;
   $("buffer").oninput();
 };
 readPrefs();

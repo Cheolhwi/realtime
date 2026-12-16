@@ -1,6 +1,13 @@
 """Bounded, process-local audio buffers and speculative turn scheduling."""
 
 from collections import OrderedDict, deque
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
 from threading import Event, Lock
 from types import SimpleNamespace
 import time
@@ -9,6 +16,25 @@ import numpy as np
 
 IN_RATE = 16000
 OUT_RATE = 44100
+_SENTENCE_END = re.compile(r"[。！？\n]|[.!?](?=\s|$)")
+_CLAUSE_END = re.compile(r"[，、；：]|[,;:](?=\s|$)")
+_HEX64_NPY = re.compile(r"^[0-9a-f]{64}\.npy$")
+
+
+def first_phrase(text, final, min_clause=6):
+    sent = _SENTENCE_END.search(text)
+    sent_end = sent.end() if sent else None
+    for match in _CLAUSE_END.finditer(text):
+        if sent_end is not None and match.end() > sent_end:
+            break
+        if len(text[: match.end()].strip()) >= min_clause:
+            return text[: match.end()]
+    if sent is not None:
+        return text[: sent.end()]
+    if len(text) >= 120:
+        space = text.rfind(" ", 0, 120)
+        return text[: space if space > 0 else 120]
+    return text if final else ""
 
 
 def as_pcm(audio):
@@ -175,12 +201,153 @@ class Mic:
 
 
 class PhraseCache:
-    """LRU of completed short TTS phrases. Each instance belongs to one fixed voice."""
-
-    def __init__(self, budget=24 * 1024**2):
+    def __init__(
+        self,
+        budget=24 * 1024**2,
+        *,
+        directory=None,
+        disk_budget=64 * 1024**2,
+        namespace="",
+        chunk_samples=8192,
+    ):
         self.limit = budget
-        self.size = self.hits = self.misses = 0
+        self.disk_limit = disk_budget
+        self.namespace = namespace
+        self.chunk_samples = max(1, int(chunk_samples))
+        self.size = self.hits = self.ssd_hits = self.misses = 0
         self.values = OrderedDict()
+        self.directory = None
+        if directory is not None:
+            root = Path(directory)
+            if not root.is_symlink():
+                try:
+                    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    if root.is_dir():
+                        self.directory = root
+                        self._cleanup_temps()
+                except OSError:
+                    self.directory = None
+
+    def _cleanup_temps(self):
+        try:
+            with os.scandir(self.directory) as entries:
+                for entry in entries:
+                    if entry.name.startswith(".tmp-") and entry.name.endswith(".npy"):
+                        try:
+                            os.unlink(entry.path)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+
+    def _disk_path(self, text):
+        payload = json.dumps(
+            [self.namespace, text], ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        return self.directory / f"{hashlib.sha256(payload).hexdigest()}.npy"
+
+    def _store_ram(self, text, frames, size):
+        while self.values and self.size + size > self.limit:
+            _, old = self.values.popitem(last=False)
+            self.size -= sum(x.nbytes for x in old)
+        self.values[text] = frames
+        self.size += size
+
+    def _load_disk(self, text):
+        if self.directory is None:
+            return None
+        path = self._disk_path(text)
+        try:
+            if path.is_symlink() or not path.is_file():
+                return None
+            if path.stat().st_size > self.disk_limit + 4096:
+                path.unlink(missing_ok=True)
+                return None
+            pcm = np.load(path, allow_pickle=False)
+            if (
+                not isinstance(pcm, np.ndarray)
+                or pcm.dtype != np.float32
+                or pcm.ndim != 1
+                or pcm.size == 0
+                or pcm.nbytes > self.limit
+                or not np.isfinite(pcm).all()
+            ):
+                path.unlink(missing_ok=True)
+                return None
+            try:
+                os.utime(path, None)
+            except OSError:
+                pass
+            pcm.flags.writeable = False
+            frames = tuple(
+                pcm[i : i + self.chunk_samples]
+                for i in range(0, pcm.size, self.chunk_samples)
+            )
+            self._store_ram(text, frames, pcm.nbytes)
+            return frames
+        except (OSError, ValueError, EOFError):
+            try:
+                if not path.is_symlink():
+                    path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+
+    def _evict_disk(self, keep):
+        try:
+            entries = []
+            total = 0
+            with os.scandir(self.directory) as it:
+                for entry in it:
+                    if not _HEX64_NPY.match(entry.name):
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    total += st.st_size
+                    entries.append((st.st_mtime_ns, st.st_size, entry.name, entry.path))
+            if total <= self.disk_limit:
+                return
+            entries.sort(key=lambda item: item[0])
+            for _, fsize, name, fpath in entries:
+                if total <= self.disk_limit:
+                    break
+                if name == keep:
+                    continue
+                try:
+                    os.unlink(fpath)
+                    total -= fsize
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def _save_disk(self, text, frames, size):
+        if self.directory is None or size > self.disk_limit:
+            return
+        tmp_name = None
+        try:
+            if shutil.disk_usage(self.directory).free < (1 << 30):
+                return
+            flat = frames[0] if len(frames) == 1 else np.concatenate(frames)
+            target = self._disk_path(text)
+            with tempfile.NamedTemporaryFile(
+                dir=self.directory, prefix=".tmp-", suffix=".npy", delete=False
+            ) as handle:
+                tmp_name = handle.name
+                np.save(handle, flat, allow_pickle=False)
+            os.replace(tmp_name, target)
+            tmp_name = None
+            self._evict_disk(keep=target.name)
+        except OSError:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
 
     def play(self, text, factory):
         if not text.strip() or len(text) > 64:
@@ -195,6 +362,15 @@ class PhraseCache:
                     audio=chunk, is_final_chunk=pos == len(frames) - 1
                 )
             return
+        frames = self._load_disk(text)
+        if frames is not None:
+            self.hits += 1
+            self.ssd_hits += 1
+            for pos, chunk in enumerate(frames):
+                yield SimpleNamespace(
+                    audio=chunk, is_final_chunk=pos == len(frames) - 1
+                )
+            return
         self.misses += 1
         frames = []
         size = 0
@@ -204,14 +380,13 @@ class PhraseCache:
                 chunk = as_pcm(item.audio).copy()
                 size += chunk.nbytes
                 if size <= self.limit:
-                    chunk.flags.writeable = False
-                    frames.append(chunk)
-                    if item.is_final_chunk and size:
-                        while self.values and self.size + size > self.limit:
-                            _, old = self.values.popitem(last=False)
-                            self.size -= sum(x.nbytes for x in old)
-                        self.values[text] = tuple(frames)
-                        self.size += size
+                    if chunk.size:
+                        chunk.flags.writeable = False
+                        frames.append(chunk)
+                    if item.is_final_chunk and frames:
+                        frozen = tuple(frames)
+                        self._store_ram(text, frozen, size)
+                        self._save_disk(text, frozen, size)
                 yield SimpleNamespace(audio=chunk, is_final_chunk=item.is_final_chunk)
                 if item.is_final_chunk:
                     return

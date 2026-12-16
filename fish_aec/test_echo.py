@@ -18,7 +18,7 @@ class TestEcho(TestCase):
         mic = EchoInput(out)
         output = np.empty((BLOCK, 1), "f")
         capture = np.zeros_like(output)
-        out.enqueue(np.ones(BLOCK * 4, "f") * 0.2)
+        out.enqueue(np.ones(BLOCK * 6, "f") * 0.2)
         for act, expected in [(lambda: None, 0), (out.commit, 0.2), (out.reset, 0)]:
             act()
             mic.callback(capture, output, BLOCK, clock, ok)
@@ -30,7 +30,7 @@ class TestEcho(TestCase):
     def test_mic_packets(self):
         mic = EchoInput(AudioOut(0.05))
         frame = np.zeros((BLOCK, 1), "f")
-        for i in range(33):
+        for i in range(66):
             mic.callback(frame, frame.copy(), BLOCK, clock, ok)
         for n in (5360, 5120, 80):
             a = mic.take(n)
@@ -51,9 +51,9 @@ class TestEcho(TestCase):
     def test_bound(self):
         mic = EchoInput(AudioOut(0.05))
         f = np.zeros((BLOCK, 1), "f")
-        for i in range(201):
+        for i in range(mic.q.maxsize + 1):
             mic.callback(f, f.copy(), BLOCK, clock, ok)
-        self.assertEqual(mic.q.qsize(), 200)
+        self.assertEqual(mic.q.qsize(), mic.q.maxsize)
         with self.assertRaises(BufferError):
             mic.take(320)
 
@@ -86,7 +86,7 @@ class TestEcho(TestCase):
         out.seal()
         for capture in received.reshape(-1, BLOCK):
             mic.callback(capture[:, None], np.empty((BLOCK, 1), "f"), BLOCK, clock, ok)
-            clean.append(mic.take(320))
+            clean.append(mic.take(160))
         y = np.concatenate(clean)
         i = IN_RATE
         erle = 20 * np.log10(echo[2 * r : 4 * r].std() / y[2 * i : 4 * i].std())

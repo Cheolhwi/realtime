@@ -13,7 +13,7 @@ import numpy as np
 
 import assets
 import bootstrap
-from runtime import AudioOut, Mic, Policy, PhraseCache
+from runtime import AudioOut, Mic, Policy, PhraseCache, first_phrase
 from voice import usable
 
 
@@ -153,6 +153,123 @@ class SoundTests(unittest.TestCase):
         self.assertEqual(made, ["不完整", "甲", "乙", "丙"])
         self.assertFalse(PhraseCache().values)
 
+    def test_first_phrase_clause_and_sentence_edges(self):
+        self.assertEqual(first_phrase("好的，", False), "")
+        self.assertEqual(first_phrase("好的，没问题，我来帮你", False), "好的，没问题，")
+        self.assertEqual(
+            first_phrase("四十二。如果你还想知道更多，我可以补充。", False),
+            "四十二。",
+        )
+        self.assertEqual(first_phrase("It is 1,000 today", False), "")
+        self.assertEqual(first_phrase("Meet at 10:30 sharp", False), "")
+        self.assertEqual(first_phrase("Actually, we can start now", False), "Actually,")
+        self.assertEqual(first_phrase("短句没有标点", True), "短句没有标点")
+        long_text = "word " * 30
+        out = first_phrase(long_text, False)
+        self.assertLessEqual(len(out), 120)
+        self.assertTrue(out.startswith("word "))
+
+    def test_ssd_phrase_cache_persistence_isolation_eviction_and_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "phrases"
+            cache_dir.mkdir()
+            stale = cache_dir / ".tmp-abandoned.npy"
+            stale.write_bytes(b"stale")
+
+            calls = []
+
+            def synth(text):
+                calls.append(text)
+                yield SimpleNamespace(audio=np.arange(6, dtype=np.float32), is_final_chunk=False)
+                yield SimpleNamespace(audio=np.arange(6, 10, dtype=np.float32), is_final_chunk=True)
+
+            c1 = PhraseCache(
+                24 * 1024**2,
+                directory=cache_dir,
+                disk_budget=64 * 1024**2,
+                namespace="ns1",
+                chunk_samples=4,
+            )
+            self.assertFalse(stale.exists())
+            draft = c1.play("取消短句", synth)
+            next(draft)
+            draft.close()
+            self.assertEqual(list(cache_dir.glob("*.npy")), [])
+
+            out1 = list(c1.play("你好世界", synth))
+            self.assertEqual(len(out1), 2)
+            self.assertEqual(len(list(cache_dir.glob("*.npy"))), 1)
+
+            c2 = PhraseCache(
+                24 * 1024**2,
+                directory=cache_dir,
+                disk_budget=64 * 1024**2,
+                namespace="ns1",
+                chunk_samples=4,
+            )
+            out2 = list(c2.play("你好世界", synth))
+            self.assertEqual(calls, ["取消短句", "你好世界"])
+            self.assertEqual((c2.hits, c2.ssd_hits), (1, 1))
+            self.assertEqual([x.audio.size for x in out2], [4, 4, 2])
+            self.assertTrue(out2[-1].is_final_chunk)
+            self.assertFalse(out2[0].audio.flags.writeable)
+            np.testing.assert_equal(
+                np.concatenate([x.audio for x in out2]),
+                np.arange(10, dtype=np.float32),
+            )
+
+            c_other = PhraseCache(
+                24 * 1024**2,
+                directory=cache_dir,
+                disk_budget=64 * 1024**2,
+                namespace="ns2",
+                chunk_samples=4,
+            )
+            list(c_other.play("你好世界", synth))
+            self.assertEqual(c_other.ssd_hits, 0)
+            self.assertEqual(len(calls), 3)
+
+            target = c2._disk_path("你好世界")
+            target.write_bytes(b"corrupt")
+            c3 = PhraseCache(
+                24 * 1024**2,
+                directory=cache_dir,
+                disk_budget=64 * 1024**2,
+                namespace="ns1",
+                chunk_samples=4,
+            )
+            list(c3.play("你好世界", synth))
+            self.assertEqual(c3.ssd_hits, 0)
+            self.assertEqual(len(calls), 4)
+            self.assertTrue(target.is_file())
+
+            evict_dir = root / "evict"
+            c_small = PhraseCache(
+                24 * 1024**2,
+                directory=evict_dir,
+                disk_budget=500,
+                namespace="ev",
+                chunk_samples=4,
+            )
+            def single_chunk(_text):
+                yield SimpleNamespace(audio=np.ones(20, np.float32), is_final_chunk=True)
+
+            list(c_small.play("一", single_chunk))
+            p1 = c_small._disk_path("一")
+            os.utime(p1, (100, 100))
+            list(c_small.play("二", single_chunk))
+            p2 = c_small._disk_path("二")
+            os.utime(p2, (200, 200))
+            list(c_small.play("三", single_chunk))
+            self.assertFalse(p1.exists())
+            self.assertTrue(c_small._disk_path("三").exists())
+
+            link_dir = root / "link_phrases"
+            link_dir.symlink_to(cache_dir)
+            c_sym = PhraseCache(directory=link_dir, namespace="ns1")
+            self.assertIsNone(c_sym.directory)
+
     def test_draft_buffer_reaches_target_and_atd_only_timer(self):
         out = AudioOut(0.25, 100)
         out.enqueue(np.ones(20))
@@ -271,6 +388,139 @@ class SoundTests(unittest.TestCase):
             mx.eval(cloned2[0].keys, cloned2[0].values)
             self.assertAlmostEqual(float(mx.max(cloned2[0].keys[:, :, :8, :]).item()), 1.0)
 
+    def test_gdn_rollback_and_mtp_speculative_parity_cpu(self):
+        try:
+            import mlx.core as mx
+            from mlx_audio.lm.models.qwen3_5 import TextModel, TextModelArgs
+            import mtp_weights
+            import thinker_engine
+        except ImportError:
+            self.skipTest("MLX unavailable in sandbox")
+
+        with mx.stream(mx.cpu):
+            mx.random.seed(42)
+            args = TextModelArgs(
+                model_type="qwen3_5",
+                hidden_size=64,
+                num_hidden_layers=4,
+                intermediate_size=128,
+                num_attention_heads=2,
+                num_key_value_heads=1,
+                head_dim=32,
+                linear_num_value_heads=2,
+                linear_num_key_heads=2,
+                linear_key_head_dim=16,
+                linear_value_head_dim=16,
+                linear_conv_kernel_dim=4,
+                full_attention_interval=4,
+                num_experts=4,
+                num_experts_per_tok=2,
+                moe_intermediate_size=32,
+                shared_expert_intermediate_size=32,
+                vocab_size=128,
+                tie_word_embeddings=False,
+            )
+            lm = TextModel(args)
+            mx.eval(lm.parameters())
+            thinker_engine._optimize_language_model(lm)
+            lm._eos_token_id = 127
+
+            prompt = mx.array([1, 2, 3, 4, 5, 6], dtype=mx.int32)
+            cand = mx.array([7, 8, 9, 10], dtype=mx.int32)
+            T = int(cand.shape[0])
+            verify_fn = thinker_engine._get_compiled_verify_step(lm, T)
+            self.assertIsNotNone(verify_fn)
+
+            for keep in (1, 2, 3, 4):
+                rejected = T - keep
+                c_ref = lm.make_cache()
+                lm.model(prompt[None], cache=c_ref)
+                lm.model(cand[:keep][None], cache=c_ref)
+                mx.eval([c.state for c in c_ref])
+
+                c_spec = lm.make_cache()
+                lm.model(prompt[None], cache=c_spec)
+                mx.eval([c.state for c in c_spec])
+                h_ver, preds, eval_list = verify_fn(cand, c_spec)
+                mx.eval(h_ver, preds, *eval_list)
+                thinker_engine.finish_verification(
+                    lm.layers, c_spec, keep=keep, rejected=rejected
+                )
+
+                for i, lyr in enumerate(lm.layers):
+                    if lyr.is_linear:
+                        self.assertIsNone(c_spec[i].conv_input)
+                        self.assertIsNone(c_spec[i].gdn_inputs)
+                        diff0 = float(mx.max(mx.abs(c_spec[i][0] - c_ref[i][0])).item())
+                        diff1 = float(mx.max(mx.abs(c_spec[i][1] - c_ref[i][1])).item())
+                        self.assertLessEqual(diff0, 1e-5, f"layer {i} keep={keep} conv_state")
+                        self.assertLessEqual(diff1, 1e-5, f"layer {i} keep={keep} rec_state")
+                    else:
+                        self.assertEqual(c_spec[i].offset, c_ref[i].offset)
+                        k_spec, v_spec = c_spec[i].state
+                        k_ref, v_ref = c_ref[i].state
+                        self.assertLessEqual(
+                            float(mx.max(mx.abs(k_spec - k_ref)).item()), 1e-5
+                        )
+                        self.assertLessEqual(
+                            float(mx.max(mx.abs(v_spec - v_ref)).item()), 1e-5
+                        )
+
+            mtp = thinker_engine.ThinkerMTP(args)
+            mx.eval(mtp.parameters())
+            thinker_engine._optimize_mtp_module(mtp)
+            lm.mtp = mtp
+            lm._mtp_draft_k = 3
+
+            from mlx_audio.lm.models.cache import KVCache
+
+            e_test = mx.random.normal((1, 2, args.hidden_size))
+            h_test = mx.random.normal((1, 2, args.hidden_size))
+            kc_full, kc_last = KVCache(), KVCache()
+            out_full = mtp(e_test, h_test, kc_full, last_only=False)[:, -1:, :]
+            out_last = mtp(e_test, h_test, kc_last, last_only=True)
+            mx.eval(out_full, out_last, kc_full.state, kc_last.state)
+            self.assertLessEqual(float(mx.max(mx.abs(out_full - out_last)).item()), 1e-5)
+            self.assertEqual(kc_full.offset, kc_last.offset)
+            self.assertLessEqual(
+                float(mx.max(mx.abs(kc_full.state[0] - kc_last.state[0])).item()), 1e-5
+            )
+            self.assertLessEqual(
+                float(mx.max(mx.abs(kc_full.state[1] - kc_last.state[1])).item()), 1e-5
+            )
+
+            ref_toks = [
+                t
+                for t, _ in thinker_engine.fast_generate_step(
+                    prompt, lm, prompt_cache=lm.make_cache(), max_tokens=16
+                )
+            ]
+            spec_toks = [
+                t
+                for t, _ in thinker_engine.speculative_generate_step(
+                    prompt, lm, prompt_cache=lm.make_cache(), max_tokens=16, num_draft_tokens=3
+                )
+            ]
+            self.assertEqual(spec_toks, ref_toks)
+            self.assertGreater(lm._last_mtp_stats["verification_steps"], 0)
+
+            raw = {f"mtp.{k}": mx.full((4,), -0.5, dtype=mx.bfloat16) for k in mtp_weights.MTP_NORM_KEYS}
+            raw["mtp.fc.weight"] = mx.zeros((4, 8), dtype=mx.bfloat16)
+            for idx in range(mtp_weights.EXPECTED_EXPERTS):
+                raw[f"mtp.layers.0.mlp.experts.{idx}.gate_proj.weight"] = mx.full((2, 4), idx, dtype=mx.bfloat16)
+                raw[f"mtp.layers.0.mlp.experts.{idx}.up_proj.weight"] = mx.full((2, 4), idx, dtype=mx.bfloat16)
+                raw[f"mtp.layers.0.mlp.experts.{idx}.down_proj.weight"] = mx.full((4, 2), idx, dtype=mx.bfloat16)
+            sanitized = mtp_weights.sanitize_mtp_weights(raw)
+            mx.eval(sanitized)
+            for k in mtp_weights.MTP_NORM_KEYS:
+                self.assertAlmostEqual(float(sanitized[k][0].item()), 0.5, places=3)
+            self.assertEqual(
+                sanitized["layers.0.mlp.switch_mlp.gate_proj.weight"].shape, (256, 2, 4)
+            )
+            self.assertEqual(
+                sanitized["layers.0.mlp.switch_mlp.down_proj.weight"].shape, (256, 4, 2)
+            )
+
     def test_ref_audio_path_loaded_before_session(self):
         import sys
         import voice
@@ -331,6 +581,82 @@ class SoundTests(unittest.TestCase):
         self.assertIsInstance(loaded[0][0], np.ndarray)
         self.assertEqual(loaded[0][0].shape, (44100,))
         self.assertEqual(loaded[0][1], "hi")
+
+    def test_local_session_first_phrase_only_on_phrase_zero(self):
+        import sys
+        import voice
+
+        synth_calls = []
+        super_calls = []
+
+        class FakeSession:
+            seed = None
+
+            def __init__(self, *models, **kw):
+                self.output = models[3]
+                self.atd = SimpleNamespace(
+                    step=lambda *a, **k: None,
+                    model=SimpleNamespace(
+                        create_streaming_session=lambda: SimpleNamespace(
+                            samples_needed=4, step=lambda *a, **k: None
+                        )
+                    ),
+                )
+                self.input = SimpleNamespace(
+                    model=SimpleNamespace(
+                        create_streaming_session=lambda **k: SimpleNamespace(
+                            feed=lambda *a: None,
+                            draft=lambda: SimpleNamespace(
+                                step=lambda **k: [], cancel=lambda: None
+                            ),
+                        )
+                    )
+                )
+                self.reply = SimpleNamespace(done=False, step=lambda **k: [])
+                self.speech = None
+                self.phrases = []
+                self.text = ""
+                self.playing = False
+                self.listening = False
+                self.current_phrase = ""
+
+            def _synthesize(self, text):
+                synth_calls.append(text)
+                yield SimpleNamespace(audio=np.ones(4, dtype=np.float32), is_final_chunk=True)
+
+            def advance(self):
+                super_calls.append(self.text)
+                return False
+
+        fake_rt = SimpleNamespace(FishSession=FakeSession)
+        fake_mx = SimpleNamespace(eval=lambda *a: None)
+        fake_atd_eng = SimpleNamespace(warm_preroll=lambda m: None)
+        args = SimpleNamespace(ref_audio=None, ref_text=None, no_eager=False, no_ssd=True)
+        models = (None, None, SimpleNamespace(sample_rate=44100))
+        with patch.dict(
+            sys.modules,
+            {
+                "mlx_audio.sts.fish_realtime": fake_rt,
+                "mlx.core": fake_mx,
+                "atd_engine": fake_atd_eng,
+            },
+        ):
+            session = voice.session_for(models, AudioOut(0.09), args)
+
+        synth_calls.clear()
+        session.text = "故宫是皇家宫殿，也是木质古建筑，非常壮观。"
+        self.assertTrue(session.advance())
+        self.assertEqual(session.current_phrase, "故宫是皇家宫殿，")
+        next(session.speech)
+        self.assertEqual(synth_calls, ["故宫是皇家宫殿，"])
+        self.assertEqual(session.text, "也是木质古建筑，非常壮观。")
+        self.assertEqual(super_calls, [])
+
+        session.speech.close()
+        session.speech = None
+        session.phrases.append((4, "故宫是皇家宫殿，"))
+        self.assertFalse(session.advance())
+        self.assertEqual(super_calls, ["也是木质古建筑，非常壮观。"])
 
 
 class InstallTests(unittest.TestCase):
