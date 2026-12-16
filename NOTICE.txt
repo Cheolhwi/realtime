@@ -1,0 +1,18 @@
+Built with Fish Audio
+
+Realtime1-Mini-Thinker, its MTP module and Realtime1-Mini-ATD
+These Fish Audio Materials are licensed under the Fish Audio Community License, Version 1.1. Copyright © 39 AI, INC. All Rights Reserved.
+See LICENSE-Realtime1.md and NOTICE-ATD.txt.
+Changes: converted Thinker to MLX affine Q4, group size 64. Extracted and
+quantized the MTP module separately. Converted ATD linear layers to Q4 and
+pruned its embedding table to the turn-detection rows used by this runtime.
+
+Fish Audio S2 Pro
+This model is licensed under the Fish Audio Research License, Copyright © 39 AI, INC. All Rights Reserved.
+See LICENSE-S2.md.
+Changes: re-quantized slow and fast transformer projections from the MLX
+Community 8-bit release to 4-bit, with 8-bit embeddings. Codec unchanged.
+
+These are unofficial community conversions. The original authors have not
+endorsed this project. Use or redistribution is subject to the applicable
+upstream agreements, including their use restrictions.
