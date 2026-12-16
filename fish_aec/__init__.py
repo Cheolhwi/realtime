@@ -11,7 +11,7 @@ from scipy.signal import firwin, upfirdn
 from .pywebrtc_audio import EchoCanceller
 from runtime import Mic, IN_RATE, OUT_RATE
 
-BLOCK = OUT_RATE // 50  # 20 ms at 44.1 kHz
+BLOCK = OUT_RATE // 100  # 10 ms at 44.1 kHz
 UP, DOWN = 160, 441
 # A causal polyphase low-pass applied identically to reference and capture.
 # One previous 10 ms block exceeds the filter support and keeps exact phase.
@@ -23,7 +23,7 @@ class EchoInput:
     def __init__(self, out):
         self.out = out
         self.mic = Mic()
-        self.q = Queue(maxsize=200)
+        self.q = Queue(maxsize=400)
         self.ready = Event()
         self.lost = False
         self.audio = np.zeros((DOWN + BLOCK, 2), np.float32)
@@ -59,7 +59,7 @@ class EchoInput:
             self.processor.stream_delay_ms = self.delay
         self.audio[DOWN:, 0] = capture
         self.audio[DOWN:, 1] = playback
-        pair = upfirdn(TAPS, self.audio, UP, DOWN, axis=0)[UP : 3 * UP]
+        pair = upfirdn(TAPS, self.audio, UP, DOWN, axis=0)[UP : 2 * UP]
         self.audio[:DOWN] = self.audio[-DOWN:]
         near, far = np.ascontiguousarray(pair.T)
         return self.processor.process(near, far)

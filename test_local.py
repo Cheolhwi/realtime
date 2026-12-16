@@ -13,7 +13,7 @@ import numpy as np
 
 import assets
 import bootstrap
-from runtime import AudioOut, Mic, Policy, PhraseCache
+from runtime import AudioOut, Mic, Policy, PhraseCache, first_phrase
 from voice import usable
 
 
@@ -152,6 +152,123 @@ class SoundTests(unittest.TestCase):
         self.assertEqual(cache.hits, 1)
         self.assertEqual(made, ["不完整", "甲", "乙", "丙"])
         self.assertFalse(PhraseCache().values)
+
+    def test_first_phrase_clause_and_sentence_edges(self):
+        self.assertEqual(first_phrase("好的，", False), "")
+        self.assertEqual(first_phrase("好的，没问题，我来帮你", False), "好的，没问题，")
+        self.assertEqual(
+            first_phrase("四十二。如果你还想知道更多，我可以补充。", False),
+            "四十二。",
+        )
+        self.assertEqual(first_phrase("It is 1,000 today", False), "")
+        self.assertEqual(first_phrase("Meet at 10:30 sharp", False), "")
+        self.assertEqual(first_phrase("Actually, we can start now", False), "Actually,")
+        self.assertEqual(first_phrase("短句没有标点", True), "短句没有标点")
+        long_text = "word " * 30
+        out = first_phrase(long_text, False)
+        self.assertLessEqual(len(out), 120)
+        self.assertTrue(out.startswith("word "))
+
+    def test_ssd_phrase_cache_persistence_isolation_eviction_and_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "phrases"
+            cache_dir.mkdir()
+            stale = cache_dir / ".tmp-abandoned.npy"
+            stale.write_bytes(b"stale")
+
+            calls = []
+
+            def synth(text):
+                calls.append(text)
+                yield SimpleNamespace(audio=np.arange(6, dtype=np.float32), is_final_chunk=False)
+                yield SimpleNamespace(audio=np.arange(6, 10, dtype=np.float32), is_final_chunk=True)
+
+            c1 = PhraseCache(
+                24 * 1024**2,
+                directory=cache_dir,
+                disk_budget=64 * 1024**2,
+                namespace="ns1",
+                chunk_samples=4,
+            )
+            self.assertFalse(stale.exists())
+            draft = c1.play("取消短句", synth)
+            next(draft)
+            draft.close()
+            self.assertEqual(list(cache_dir.glob("*.npy")), [])
+
+            out1 = list(c1.play("你好世界", synth))
+            self.assertEqual(len(out1), 2)
+            self.assertEqual(len(list(cache_dir.glob("*.npy"))), 1)
+
+            c2 = PhraseCache(
+                24 * 1024**2,
+                directory=cache_dir,
+                disk_budget=64 * 1024**2,
+                namespace="ns1",
+                chunk_samples=4,
+            )
+            out2 = list(c2.play("你好世界", synth))
+            self.assertEqual(calls, ["取消短句", "你好世界"])
+            self.assertEqual((c2.hits, c2.ssd_hits), (1, 1))
+            self.assertEqual([x.audio.size for x in out2], [4, 4, 2])
+            self.assertTrue(out2[-1].is_final_chunk)
+            self.assertFalse(out2[0].audio.flags.writeable)
+            np.testing.assert_equal(
+                np.concatenate([x.audio for x in out2]),
+                np.arange(10, dtype=np.float32),
+            )
+
+            c_other = PhraseCache(
+                24 * 1024**2,
+                directory=cache_dir,
+                disk_budget=64 * 1024**2,
+                namespace="ns2",
+                chunk_samples=4,
+            )
+            list(c_other.play("你好世界", synth))
+            self.assertEqual(c_other.ssd_hits, 0)
+            self.assertEqual(len(calls), 3)
+
+            target = c2._disk_path("你好世界")
+            target.write_bytes(b"corrupt")
+            c3 = PhraseCache(
+                24 * 1024**2,
+                directory=cache_dir,
+                disk_budget=64 * 1024**2,
+                namespace="ns1",
+                chunk_samples=4,
+            )
+            list(c3.play("你好世界", synth))
+            self.assertEqual(c3.ssd_hits, 0)
+            self.assertEqual(len(calls), 4)
+            self.assertTrue(target.is_file())
+
+            evict_dir = root / "evict"
+            c_small = PhraseCache(
+                24 * 1024**2,
+                directory=evict_dir,
+                disk_budget=500,
+                namespace="ev",
+                chunk_samples=4,
+            )
+            def single_chunk(_text):
+                yield SimpleNamespace(audio=np.ones(20, np.float32), is_final_chunk=True)
+
+            list(c_small.play("一", single_chunk))
+            p1 = c_small._disk_path("一")
+            os.utime(p1, (100, 100))
+            list(c_small.play("二", single_chunk))
+            p2 = c_small._disk_path("二")
+            os.utime(p2, (200, 200))
+            list(c_small.play("三", single_chunk))
+            self.assertFalse(p1.exists())
+            self.assertTrue(c_small._disk_path("三").exists())
+
+            link_dir = root / "link_phrases"
+            link_dir.symlink_to(cache_dir)
+            c_sym = PhraseCache(directory=link_dir, namespace="ns1")
+            self.assertIsNone(c_sym.directory)
 
     def test_draft_buffer_reaches_target_and_atd_only_timer(self):
         out = AudioOut(0.25, 100)
@@ -331,6 +448,82 @@ class SoundTests(unittest.TestCase):
         self.assertIsInstance(loaded[0][0], np.ndarray)
         self.assertEqual(loaded[0][0].shape, (44100,))
         self.assertEqual(loaded[0][1], "hi")
+
+    def test_local_session_first_phrase_only_on_phrase_zero(self):
+        import sys
+        import voice
+
+        synth_calls = []
+        super_calls = []
+
+        class FakeSession:
+            seed = None
+
+            def __init__(self, *models, **kw):
+                self.output = models[3]
+                self.atd = SimpleNamespace(
+                    step=lambda *a, **k: None,
+                    model=SimpleNamespace(
+                        create_streaming_session=lambda: SimpleNamespace(
+                            samples_needed=4, step=lambda *a, **k: None
+                        )
+                    ),
+                )
+                self.input = SimpleNamespace(
+                    model=SimpleNamespace(
+                        create_streaming_session=lambda **k: SimpleNamespace(
+                            feed=lambda *a: None,
+                            draft=lambda: SimpleNamespace(
+                                step=lambda **k: [], cancel=lambda: None
+                            ),
+                        )
+                    )
+                )
+                self.reply = SimpleNamespace(done=False, step=lambda **k: [])
+                self.speech = None
+                self.phrases = []
+                self.text = ""
+                self.playing = False
+                self.listening = False
+                self.current_phrase = ""
+
+            def _synthesize(self, text):
+                synth_calls.append(text)
+                yield SimpleNamespace(audio=np.ones(4, dtype=np.float32), is_final_chunk=True)
+
+            def advance(self):
+                super_calls.append(self.text)
+                return False
+
+        fake_rt = SimpleNamespace(FishSession=FakeSession)
+        fake_mx = SimpleNamespace(eval=lambda *a: None)
+        fake_atd_eng = SimpleNamespace(warm_preroll=lambda m: None)
+        args = SimpleNamespace(ref_audio=None, ref_text=None, no_eager=False, no_ssd=True)
+        models = (None, None, SimpleNamespace(sample_rate=44100))
+        with patch.dict(
+            sys.modules,
+            {
+                "mlx_audio.sts.fish_realtime": fake_rt,
+                "mlx.core": fake_mx,
+                "atd_engine": fake_atd_eng,
+            },
+        ):
+            session = voice.session_for(models, AudioOut(0.09), args)
+
+        synth_calls.clear()
+        session.text = "故宫是皇家宫殿，也是木质古建筑，非常壮观。"
+        self.assertTrue(session.advance())
+        self.assertEqual(session.current_phrase, "故宫是皇家宫殿，")
+        next(session.speech)
+        self.assertEqual(synth_calls, ["故宫是皇家宫殿，"])
+        self.assertEqual(session.text, "也是木质古建筑，非常壮观。")
+        self.assertEqual(super_calls, [])
+
+        session.speech.close()
+        session.speech = None
+        session.phrases.append((4, "故宫是皇家宫殿，"))
+        self.assertFalse(session.advance())
+        self.assertEqual(super_calls, ["也是木质古建筑，非常壮观。"])
 
 
 class InstallTests(unittest.TestCase):

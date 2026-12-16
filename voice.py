@@ -220,7 +220,7 @@ def load_all(args):
 
 def session_for(models, out, args):
     from mlx_audio.sts.fish_realtime import FishSession
-    from runtime import PhraseCache
+    from runtime import PhraseCache, as_pcm, first_phrase
     import mlx.core as mx
     import numpy as np
 
@@ -259,6 +259,18 @@ def session_for(models, out, args):
                 mx.eval(next(stream).audio)
             finally:
                 stream.close()
+            codec = getattr(getattr(self, "tts", None), "codec", None)
+            if codec is not None and hasattr(codec, "streaming_step"):
+                n_cb = (
+                    getattr(getattr(self.tts, "_s2_engine", None), "num_codebooks", None)
+                    or getattr(getattr(self.tts, "model", None), "num_codebooks", 10)
+                )
+                for t_len in (2, 4):
+                    codec.reset_streaming_state()
+                    mx.eval(
+                        codec.streaming_step(mx.zeros((1, n_cb, t_len), dtype=mx.int32))
+                    )
+                codec.reset_streaming_state()
             detector.step(np.zeros(detector.samples_needed, np.float32))
             if self.seed is not None:
                 mx.random.seed(self.seed)
@@ -278,6 +290,19 @@ def session_for(models, out, args):
                     self.text += "".join(self.reply.step(max_decode_tokens=2))
                     return True
                 return False
+            if not self.output.sealed and self.speech is None and not self.phrases:
+                phrase = first_phrase(self.text, self.reply.done)
+                if phrase:
+                    self.text = self.text[len(phrase) :]
+                    if phrase.strip():
+                        self.current_phrase = phrase
+                        self.speech = self._synthesize(phrase.strip())
+                    return True
+                if self.reply.done:
+                    self.output.seal()
+                    return True
+                self.text += "".join(self.reply.step(max_decode_tokens=2))
+                return True
             return super().advance()
 
     ref_audio = args.ref_audio
@@ -298,7 +323,31 @@ def session_for(models, out, args):
     )
     print("预热 ATD、Thinker、S2 Pro…")
     session.warmup()
-    session.phrases_lru = PhraseCache()
+    if args.no_ssd:
+        session.phrases_lru = PhraseCache()
+    else:
+        s2_key = getattr(models[2], "_s2_cache_key", None)
+        if s2_key is None:
+            import s2_engine
+
+            s2_key = s2_engine.s2_cache_key(ROOT / "s2", slow_bits=4, fast_bits=4)
+        if ref_audio is None:
+            ref_voice_key = "default"
+        else:
+            ref_voice_key = hashlib.sha256(
+                as_pcm(ref_audio).tobytes() + b"\0" + (args.ref_text or "").encode("utf-8")
+            ).hexdigest()
+        phrase_ns = hashlib.sha256(
+            json.dumps(
+                [s2_key, ref_voice_key, models[2].sample_rate, "f32v1"],
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        session.phrases_lru = PhraseCache(
+            directory=CACHE / "phrases",
+            disk_budget=64 * 1024**2,
+            namespace=phrase_ns,
+        )
     if not args.no_ssd:
         try:
             from prefix import prime
@@ -405,7 +454,7 @@ def smoke(session, out, policy, *, samples=None, timeout=45):
 
     pcm = test_question(session) if samples is None else samples
     pcm = np.pad(pcm, (IN_RATE, IN_RATE * 8))
-    dest = np.empty(OUT_RATE // 50, np.float32)
+    dest = np.empty(OUT_RATE // 100, np.float32)
     peak = 0
     count = 0
     i = 0
@@ -420,7 +469,7 @@ def smoke(session, out, policy, *, samples=None, timeout=45):
         elif tick <= elapsed:
             count += out.pull(dest)
             peak = max(peak, float(np.max(np.abs(dest))))
-            tick += 0.02
+            tick += 0.01
             policy.sample(out)
         elif not session.advance():
             time.sleep(0.002)
@@ -488,6 +537,7 @@ def main():
             "discarded": policy.discarded,
             "interruptions": policy.interrupts,
             "cache_hits": cache.hits,
+            "ssd_cache_hits": cache.ssd_hits,
             "cache_misses": cache.misses,
             "underflows": out.underflows,
             "peak_gib": round(mx.get_peak_memory() / GIB, 2),

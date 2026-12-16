@@ -79,7 +79,7 @@ def args_for(argv):
     ap.add_argument("--no-aec", action="store_true", help="关闭默认回声消除，建议戴耳机")
     ap.add_argument("--no-eager", action="store_true", help="关闭提前生成")
     ap.add_argument(
-        "--buffer", type=float, default=0.25, help="播放预缓冲秒数，0.05–0.5"
+        "--buffer", type=float, default=0.09, help="播放预缓冲秒数，0.05–0.5"
     )
     ap.add_argument("--input-device", type=int)
     ap.add_argument("--output-device", type=int)
