@@ -21,3 +21,4 @@ downloads/
 .release/
 .ruff_cache/
 *.safetensors
+generated_images/

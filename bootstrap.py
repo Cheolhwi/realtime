@@ -81,6 +81,9 @@ FILES = (
     "tests/test_memory.py",
     # Metadata & licenses
     "README.md",
+    "README.en.md",
+    "docs/guide.md",
+    "docs/assets/realtime.webp",
     "requirements.txt",
     "weights.json",
     "LICENSE-Realtime1.md",
