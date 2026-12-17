@@ -1,0 +1,60 @@
+Fish Audio Realtime1-Mini-ATD
+These Fish Audio Materials are licensed under the Fish Audio Community License, Version 1.1.
+Copyright © 39 AI, INC. All Rights Reserved.
+
+================================================================================
+1. Upstream Model & Code Attribution (Apache License, Version 2.0)
+================================================================================
+
+This distribution incorporates and modifies architecture components derived from
+upstream Apache-2.0 open-source releases:
+
+- Text backbone primitives (hybrid Gated DeltaNet + grouped-query attention
+  layers, SwiGLU MLP, and RMSNorm modules): derived from Qwen3.5 (Alibaba Cloud
+  / Qwen Team), distributed under the Apache License, Version 2.0
+  (https://www.apache.org/licenses/LICENSE-2.0).
+  Modifications: adapted into `FishAtdForConditionalGeneration` /
+  `FishAtdTextModel` (`model_type="fish_atd"` / `"fish_atd_text"`) for causal
+  streaming 8-token chunk turn detection with tied constrained 8-class turn
+  readout, fixed non-persistent FP32 rotary inverse frequencies, and persistent
+  streaming cache management.
+
+- Audio encoder architecture (`FishAtdAudioEncoder`, 3-stage stride-2 Conv2d
+  frontend + causal RoPE Transformer encoder): derived from the Qwen3-Omni-style
+  audio encoder architecture (Alibaba Cloud / Qwen Team), distributed under the
+  Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
+  Modifications: adapted into `audio_encoder_fish_atd.py` with causal sliding
+  attention windows (`window_size=[255, 0]`), 300-frame streaming window
+  slicing, automatic FlashAttention / PyTorch SDPA fallback, and input
+  device/dtype alignment.
+
+The Apache License, Version 2.0 text is available at:
+  https://www.apache.org/licenses/LICENSE-2.0
+
+================================================================================
+2. Bundled Audio Sample Attribution (CC BY 4.0)
+================================================================================
+
+The bundled example audio files under `examples/` are derived from the
+LibriSpeech ASR corpus (`test-clean` split, OpenSLR 12,
+https://www.openslr.org/12), licensed under Creative Commons Attribution 4.0
+International (CC BY 4.0, https://creativecommons.org/licenses/by/4.0/).
+LibriSpeech is itself derived from public-domain LibriVox audiobook recordings.
+
+- `examples/sample_speech.wav` (8.58 s, 16 kHz mono PCM):
+  Derived from LibriSpeech `test-clean` utterance `1089-134686-0034` with
+  appended digital silence (0.27 s original alignment padding + 2.50 s trailing
+  silence so the full 26-chunk turn completion falls inside the WAV file).
+
+- `examples/sample_multiturn.wav` (34.50 s, 16 kHz mono PCM):
+  Derived by concatenating three LibriSpeech `test-clean` utterances from
+  speaker `1089` with digital silence pauses between utterances:
+    * `1089-134686-0004` (at 0.50 s - 5.94 s)
+    * `1089-134686-0014` (at 8.50 s - 10.74 s)
+    * `1089-134686-0018` (at 15.50 s - 31.50 s)
+  plus 3.00 s of trailing silence.
+
+Citation for LibriSpeech:
+  Vassil Panayotov, Guoguo Chen, Daniel Povey, and Sanjeev Khudanpur,
+  "LibriSpeech: an ASR corpus based on public domain audio books,"
+  Proc. IEEE ICASSP 2015, pp. 5206-5210.

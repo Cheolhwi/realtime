@@ -1,0 +1,605 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="voice-token" content="__LOCAL_TOKEN__" />
+    <title>Realtime Voice · 语音工作台</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="console.css" />
+    <script src="console.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="bar">
+        <a class="brand" href="#studio"
+          ><span class="logo"><i></i><i></i><i></i><i></i><i></i></span>Realtime Voice</a
+        >
+        <nav>
+          <a href="#studio" data-page="studio"><b data-i="wave"></b>工作台</a>
+          <a href="#library" data-page="library"><b data-i="library"></b>音色库</a>
+          <a href="#tools" data-page="tools"><b data-i="tools"></b>工具管理</a>
+          <a href="#context" data-page="context"><b data-i="layers"></b>上下文</a>
+          <a href="#logs" data-page="logs"><b data-i="terminal"></b>运行日志</a>
+        </nav>
+        <div class="status">
+          <span id="network"><i></i>连接中</span
+          ><button class="icon" data-open="help" title="使用帮助" aria-label="使用帮助">
+            <b data-i="help"></b>
+          </button>
+        </div>
+      </div>
+    </header>
+    <main>
+      <div id="error" role="alert" hidden></div>
+      <div id="liveBanner" hidden><span id="miniStatus"></span><button id="stopMini">停止</button></div>
+      <div id="approvals" aria-live="polite" hidden></div>
+      <section id="studio">
+        <div class="title">
+          <div>
+            <h1>语音工作台</h1>
+            <a id="studioContextBadge" class="model contextBadge" href="#context" hidden></a>
+          </div>
+          <button class="outline" data-open="prefs"><b data-i="sliders"></b>偏好设置</button>
+        </div>
+        <div class="split">
+          <div id="stage">
+            <div class="stagebar">
+              <span class="state"><i></i><span id="phase">待机中</span></span
+              ><time id="timer">00:00</time>
+            </div>
+            <canvas aria-hidden="true" id="wave"></canvas>
+            <div class="controls">
+              <button class="primary" id="start" disabled>
+                <b data-i="mic"></b><span>开始对话</span>
+              </button>
+              <div id="hint">开始后可直接说话，随时插话打断</div>
+            </div>
+          </div>
+          <article class="settings">
+            <div class="row">
+              <h2>会话设置</h2>
+              <button id="refresh" class="icon" title="刷新设备" aria-label="刷新设备">
+                <b data-i="refresh"></b>
+              </button>
+            </div>
+            <div class="field">
+              <div class="row">
+                <label for="voice">助手音色</label><a href="#library">管理音色 <b data-i="arrow"></b></a>
+              </div>
+              <div class="select voice">
+                <b data-i="wave"></b
+                ><select id="voice">
+                  <option value="off">自然音色（随机）</option></select
+                ><b data-i="down"></b>
+              </div>
+            </div>
+            <div class="field">
+              <label for="input">麦克风</label>
+              <div class="select">
+                <b data-i="mic"></b
+                ><select id="input">
+                  <option value="">跟随系统默认</option></select
+                ><b data-i="down"></b>
+              </div>
+            </div>
+            <div class="field">
+              <label for="output">扬声器</label>
+              <div class="select">
+                <b data-i="speaker"></b
+                ><select id="output">
+                  <option value="">跟随系统默认</option></select
+                ><b data-i="down"></b>
+              </div>
+            </div>
+            <label class="row toggle"
+              >回声消除 <span class="tag">AEC3</span
+              ><input id="aec" type="checkbox" role="switch" checked
+            /></label>
+          </article>
+        </div>
+        <div id="privacy" hidden>内置工具与普通 MCP 工具默认自动执行（破坏性 MCP 工具默认询问），可在工具管理中更改。离开前请停止对话，控制台失联约 90 秒后会自动停止。</div>
+        <article class="transcript">
+          <div class="row">
+            <h2><b data-i="message"></b>助手回复</h2>
+            <span id="count" class="count">0</span>
+            <div class="actions">
+              <button class="outline small" id="save" data-open="saveModal" disabled>
+                <b data-i="bookmark"></b>保存上一句音色
+              </button>
+              <button class="icon" id="clear" aria-label="清空回复列表" title="清空回复列表" disabled>
+                <b data-i="trash"></b>
+              </button>
+            </div>
+          </div>
+          <div id="empty" class="empty">
+            <div class="miniWave" aria-hidden="true"></div>
+            <strong>等待第一轮对话</strong>
+            <span>助手说完后，回复文字会显示在这里</span>
+          </div>
+          <div id="replies" hidden aria-live="polite"></div>
+        </article>
+      </section>
+      <section id="library" hidden>
+        <div class="title">
+          <div>
+            <h1>音色库</h1>
+            <span class="model" id="total">0 个自定义音色</span>
+          </div>
+          <button class="primary" data-open="addModal"><b data-i="plus"></b>导入音色</button>
+        </div>
+        <div id="cards"></div>
+        <article class="empty libraryEmpty" id="emptyLib">
+          <b data-i="library"></b><strong>添加第一个专属音色</strong>
+          <span>导入一段清晰的单人录音，或在工作台保存助手刚刚说完的短句。</span>
+          <button class="outline" data-open="addModal"><b data-i="upload"></b>选择录音</button>
+        </article>
+        <p class="note">
+          “原声”播放你导入的录音，“合成试听”使用语音合成朗读一段新文字。合成试听需先停止实时对话。
+        </p>
+      </section>
+      <section id="tools" hidden>
+        <div class="title">
+          <div>
+            <h1>工具管理</h1>
+            <span class="model" id="toolTotal"></span>
+          </div>
+          <button id="clearTools" class="outline"><b data-i="trash"></b>清空记录</button>
+        </div>
+        <div class="toolGrid">
+          <div class="toolColumn">
+            <article class="toolPanel">
+              <h2>可用工具</h2>
+              <p>内置工具与普通 MCP 工具默认自动执行；声明为破坏性的 MCP 工具默认每次询问，均可在此调整。</p>
+              <div id="toolList"></div>
+              <p>所有工具的权限都会保存在本机。停用立即生效，启用或修改 MCP 后请重开对话以更新语音工具列表。</p>
+            </article>
+            <article class="toolPanel">
+              <div class="row">
+                <h2>MCP 服务 <span class="tag">stdio</span></h2>
+                <button class="outline small" id="connectMcp">连接服务</button>
+              </div>
+              <p id="mcpState"></p>
+              <p>
+                在项目目录的 mcp.local.json
+                中配置本机服务（支持 PATH 命令，tools 白名单可选）。修改配置后待机点击即可重新加载。
+              </p>
+            </article>
+          </div>
+          <div class="toolColumn">
+            <article class="toolPanel">
+              <h2>测试工具</h2>
+              <p>无需开麦。提交后会按当前权限实际执行，包括打开应用和更改音量。</p>
+              <form id="testTool">
+                <div class="select">
+                  <select id="testName" aria-label="测试工具"></select
+                  ><b data-i="down"></b>
+                </div>
+                <div id="toolInputs"></div>
+                <button type="submit" class="primary"><b data-i="play"></b><span>提交测试</span></button>
+              </form>
+            </article>
+            <article class="toolPanel">
+              <h2>调用记录 <span class="tag" id="jobTotal">0</span></h2>
+              <div id="toolHistory"></div>
+              <p>最近 40 次调用保存在内存中。取消可停止等待，已经发生的操作可能仍然生效。</p>
+            </article>
+          </div>
+        </div>
+      </section>
+      <section id="context" hidden>
+        <div class="title">
+          <div>
+            <h1>上下文管理</h1>
+            <span class="model" id="contextSummaryTag"></span>
+          </div>
+        </div>
+        <div class="toolGrid contextGrid">
+          <div class="toolColumn">
+            <article class="toolPanel">
+              <div class="row">
+                <h2>上下文窗口与会话状态</h2>
+                <span class="tag" id="harnessStateTag">待机</span>
+              </div>
+              <div class="budgetBox">
+                <div class="row budgetMeta">
+                  <span id="contextTokensText">0 / 12,000 tokens</span>
+                  <strong id="contextPctText">0%</strong>
+                </div>
+                <div class="budgetTrack" aria-label="上下文窗口使用率">
+                  <div class="budgetFill" id="contextBudgetFill"></div>
+                </div>
+              </div>
+              <div class="metaPills">
+                <span class="metaItem">前缀缓存 <span class="tag" id="prefixCacheTag">待建立</span></span>
+                <span class="metaItem">压缩次数 <span class="tag" id="compactionsTag">0</span></span>
+                <span class="metaItem" id="tokenSplitText">静态 0 · 动态 0</span>
+              </div>
+              <p id="harnessCounters" class="metaLine"></p>
+              <div class="contextActions">
+                <button type="button" class="outline small" id="compactContext">
+                  <b data-i="layers"></b>立即压缩
+                </button>
+                <button type="button" class="outline small" id="resetContext">
+                  <b data-i="refresh"></b>重置会话
+                </button>
+              </div>
+              <details class="promptDetails">
+                <summary>查看当前拼装提示词（静态前缀 + 动态上下文）</summary>
+                <div class="promptBlock">
+                  <small>静态前缀（Layer 1 · SSD 缓存稳定）</small>
+                  <pre class="promptCode" id="staticPromptPreview"></pre>
+                </div>
+                <div class="promptBlock">
+                  <small>动态上下文（Layers 2–4）</small>
+                  <pre class="promptCode" id="dynamicContextPreview"></pre>
+                </div>
+                <div class="promptBlock" id="compactedSummaryBlock" hidden>
+                  <small>当前压缩摘要</small>
+                  <pre class="promptCode" id="compactedSummaryPreview"></pre>
+                </div>
+              </details>
+            </article>
+            <article class="toolPanel">
+              <h2>人设预设与提示词配置</h2>
+              <p>预设与自定义指令组成静态前缀，修改后保留前缀缓存稳定性，并自动同步至运行中的语音会话。</p>
+              <form id="contextConfigForm" class="contextForm">
+                <div class="field">
+                  <label for="presetSelect">人设预设</label>
+                  <div class="select plainSelect">
+                    <select id="presetSelect"></select
+                    ><b data-i="down"></b>
+                  </div>
+                  <small id="presetHint" class="fieldHint"></small>
+                </div>
+                <div class="field">
+                  <label for="customInstructions">自定义补充指令</label>
+                  <textarea
+                    id="customInstructions"
+                    rows="3"
+                    maxlength="2000"
+                    placeholder="填写希望助手长期遵循的额外要求（如称呼、风格、领域偏好）"
+                  ></textarea>
+                </div>
+                <div class="configGrid">
+                  <label class="field"
+                    >上下文预算 (tokens)<input
+                      id="maxContextTokens"
+                      type="number"
+                      min="2048"
+                      max="65536"
+                      step="256"
+                      required
+                  /></label>
+                  <label class="field"
+                    >自动压缩阈值 (%)<input
+                      id="compactThresholdPct"
+                      type="number"
+                      min="40"
+                      max="95"
+                      step="1"
+                      required
+                  /></label>
+                  <label class="field"
+                    >单轮最多连续工具调用 (1–5)<input
+                      id="maxToolSteps"
+                      type="number"
+                      min="1"
+                      max="5"
+                      step="1"
+                      required
+                  /></label>
+                </div>
+                <label class="row toggle"
+                  >保存会话 Trace 日志 <span class="tag">JSONL</span
+                  ><input id="traceEnabled" type="checkbox" role="switch" checked
+                /></label>
+                <div class="configFooter">
+                  <button type="submit" class="primary" id="saveContextConfig">保存配置</button>
+                  <span id="configDirtyHint" class="dirtyHint" hidden>有未保存更改</span>
+                </div>
+              </form>
+            </article>
+          </div>
+          <div class="toolColumn">
+            <article class="toolPanel">
+              <div class="row">
+                <h2>长期记忆 <span class="tag" id="memoryTotal">0</span></h2>
+                <button type="button" class="outline small" id="clearMemories" disabled>清空记忆</button>
+              </div>
+              <p>跨会话持久化保存的关键事实或偏好，最多 30 条，以动态上下文注入而不破坏静态前缀缓存。</p>
+              <form id="memoryForm" class="memoryForm">
+                <input
+                  id="memoryInput"
+                  type="text"
+                  maxlength="300"
+                  required
+                  placeholder="添加一条长期记忆，例如：我常用 macOS 和 Python"
+                  aria-label="新增长期记忆"
+                />
+                <button type="submit" class="primary small"><b data-i="plus"></b>添加</button>
+              </form>
+              <div id="memoryList"></div>
+            </article>
+            <article class="toolPanel">
+              <div class="row">
+                <h2>深度推理模型（复杂问题委派）</h2>
+                <span class="tag" id="delegateStatusTag">未启用</span>
+              </div>
+              <p>
+                复杂推理、算法数学、代码调试或方案对比问题自动委派给外部模型。密钥仅保存于本机
+                delegate.local.json，界面始终脱敏显示。
+              </p>
+              <form id="delegateForm" class="contextForm">
+                <label class="row toggle"
+                  >启用复杂问题委派 <span class="tag">ask_expert</span
+                  ><input id="delegateEnabled" type="checkbox" role="switch"
+                /></label>
+                <div class="field">
+                  <label for="delegateBaseUrl">接口地址 (Base URL)</label>
+                  <input
+                    id="delegateBaseUrl"
+                    type="text"
+                    maxlength="300"
+                    placeholder="https://example.com 或 https://example.com/v1"
+                  />
+                </div>
+                <div class="field">
+                  <div class="row">
+                    <label for="delegateApiKey">API Key</label>
+                    <small id="delegateKeyHint" class="fieldHint">未设置</small>
+                  </div>
+                  <input
+                    id="delegateApiKey"
+                    type="password"
+                    autocomplete="off"
+                    maxlength="300"
+                    placeholder="留空则保持已保存密钥"
+                  />
+                </div>
+                <div class="field">
+                  <div class="row">
+                    <label for="delegateModel">推理模型 (Model)</label>
+                    <small id="delegateModelsHint" class="fieldHint"></small>
+                  </div>
+                  <div class="modelFetchRow">
+                    <input
+                      id="delegateModel"
+                      type="text"
+                      list="delegateModelList"
+                      maxlength="200"
+                      placeholder="例如 deepseek-flash"
+                    />
+                    <datalist id="delegateModelList"></datalist>
+                    <button type="button" class="outline small" id="fetchDelegateModels">
+                      拉取模型
+                    </button>
+                  </div>
+                </div>
+                <div class="delegateGrid">
+                  <div class="field">
+                    <label for="delegateProtocol">协议 (Protocol)</label>
+                    <div class="select plainSelect compactSelect">
+                      <select id="delegateProtocol">
+                        <option value="openai">OpenAI 兼容</option>
+                        <option value="anthropic">Anthropic 兼容</option></select
+                      ><b data-i="down"></b>
+                    </div>
+                  </div>
+                  <label class="field"
+                    >最大输出 (Max Tokens)<input
+                      id="delegateMaxTokens"
+                      type="number"
+                      min="256"
+                      max="16384"
+                      step="128"
+                      value="2048"
+                      required
+                  /></label>
+                </div>
+                <div class="delegateGrid">
+                  <div class="field">
+                    <label for="delegateRoutingMode">双脑分流模式</label>
+                    <div class="select plainSelect compactSelect">
+                      <select id="delegateRoutingMode">
+                        <option value="smart">智能分流（默认）</option>
+                        <option value="prefer_expert">复杂优先（保守委派）</option>
+                        <option value="explicit">仅显式口令触发</option></select
+                      ><b data-i="down"></b>
+                    </div>
+                  </div>
+                  <label class="field"
+                    >强模型最大工具步数 (1–10)<input
+                      id="delegateMaxAgentSteps"
+                      type="number"
+                      min="1"
+                      max="10"
+                      step="1"
+                      value="5"
+                      required
+                  /></label>
+                </div>
+                <label class="row toggle"
+                  >允许强模型调用本机与 MCP 工具 <span class="tag">Agent</span>
+                  <input id="delegateEnableTools" type="checkbox" role="switch" checked
+                /></label>
+                <label class="row toggle"
+                  >委派时播放本地等待垫音
+                  <input id="delegateFillerEnabled" type="checkbox" role="switch" checked
+                /></label>
+                <div class="field">
+                  <label for="delegateFillerText">等待垫音短句</label>
+                  <input
+                    id="delegateFillerText"
+                    type="text"
+                    maxlength="30"
+                    placeholder="我想一下。"
+                  />
+                </div>
+                <div class="configFooter">
+                  <button type="submit" class="primary" id="saveDelegateConfig">保存推理配置</button>
+                  <button type="button" class="outline small" id="clearDelegateKey" hidden>
+                    清除密钥
+                  </button>
+                  <span id="delegateDirtyHint" class="dirtyHint" hidden>有未保存更改</span>
+                </div>
+              </form>
+            </article>
+            <article class="toolPanel">
+              <h2>Harness 评测与轮次追踪</h2>
+              <p>离线评测套件在不占用 GPU 或麦克风的情况下回归验证轮次检测、工具链、上下文压缩与压力场景。</p>
+              <div class="harnessBar">
+                <div class="select plainSelect harnessSelect">
+                  <select id="harnessSuite" aria-label="评测套件">
+                    <option value="all">全部场景 (all)</option>
+                    <option value="turns">轮次与打断 (turns)</option>
+                    <option value="tools">工具与防循环 (tools)</option>
+                    <option value="context">上下文与压缩 (context)</option>
+                    <option value="stress">长会话压力 (stress)</option></select
+                  ><b data-i="down"></b>
+                </div>
+                <button type="button" class="primary small" id="runHarness">
+                  <b data-i="play"></b><span>运行离线 Harness</span>
+                </button>
+              </div>
+              <div class="harnessSummary">
+                <span class="tag" id="harnessEvalBadge">未运行</span>
+                <span id="harnessEvalText">尚未运行离线评测</span>
+              </div>
+              <div id="harnessResults"></div>
+              <div class="traceSection">
+                <div class="row">
+                  <h3>轮次追踪 (Traces) <span class="tag" id="traceTotal">0</span></h3>
+                </div>
+                <div id="traceList"></div>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+      <section id="logs" hidden>
+        <div class="title">
+          <div>
+            <h1>运行日志</h1>
+            <span class="model">最近 160 行</span>
+          </div>
+          <button class="outline" id="copy"><b data-i="copy"></b>复制日志</button>
+        </div>
+        <div class="terminal">
+          <div class="row"><span>Realtime Voice</span><span id="logStatus">待机中</span></div>
+          <pre id="log"></pre>
+        </div>
+        <p class="note">日志可能包含助手回复和本机路径，仅保留在服务内存中。分享前请检查内容。</p>
+      </section>
+      <footer>
+        <span><b data-i="shield"></b>本机推理 · 语音不上传</span><span>本地全双工语音</span>
+      </footer>
+    </main>
+    <dialog id="addModal">
+      <form id="upload">
+        <h2>导入音色</h2>
+        <p>使用你有权使用的单人说话录音，建议 10–20 秒。</p>
+        <label
+          >音色名称<input type="text" name="name" required maxlength="64" placeholder="例如 晴天"
+        /></label>
+        <label class="drop" id="drop"
+          ><input
+            id="file"
+            name="file"
+            type="file"
+            required
+            accept=".wav,.m4a,.mp3,.aac,.flac,.caf,.aif,.aiff,.ogg"
+          /><b data-i="upload"></b><strong id="filename">拖入录音或点击选择</strong
+          ><span>WAV、M4A、MP3 等 · 最长 30 秒 · 25 MB</span></label
+        >
+        <label
+          >录音原文<textarea
+            name="text"
+            required
+            rows="4"
+            maxlength="4000"
+            placeholder="请逐字填写录音中的话，包含标点。"
+          ></textarea>
+        </label>
+        <div class="buttons">
+          <button type="button" class="outline" data-close>取消</button
+          ><button type="submit" class="primary">导入音色</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="saveModal">
+      <form id="saveForm">
+        <h2>保存上一句音色</h2>
+        <p>将最近一次完整回复的最后一个短句和对应原文保存为参考音色。不会保存麦克风录音。</p>
+        <label
+          >音色名称<input
+            name="name"
+            type="text"
+            required
+            maxlength="64"
+            placeholder="例如 晴天"
+            autofocus
+        /></label>
+        <div class="buttons">
+          <button class="outline" type="button" data-close>取消</button
+          ><button type="submit" class="primary">保存音色</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="prefs">
+      <form id="preferences">
+        <h2>偏好设置</h2>
+        <p>设置保存在当前浏览器，下次开始对话时生效。</p>
+        <label class="row toggle"
+          >提前生成回复<input id="eager" type="checkbox" role="switch" checked
+        /></label>
+        <p>在你说完前尝试生成回复，以减少等待。</p>
+        <label class="row" for="buffer">播放预缓冲 <output id="ms">90 ms</output></label>
+        <input type="range" id="buffer" min="50" max="500" step="10" value="90" />
+        <p>声音断续时可适当增加缓冲，首句播放也会稍晚。</p>
+        <div class="buttons">
+          <button class="outline" id="resetPrefs" type="button">恢复默认</button
+          ><button type="submit" class="primary">完成</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="confirm">
+      <form id="confirmForm">
+        <h2 id="confirmTitle"></h2>
+        <p id="confirmText"></p>
+        <div class="buttons">
+          <button class="outline" type="button" data-close>取消</button
+          ><button class="primary" type="submit">确认</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="help">
+      <div class="help">
+        <h2>使用帮助</h2>
+        <p>
+          双击项目里的 Console.command
+          打开控制台。保留终端窗口，点击“开始对话”，等到“正在聆听”再说话。首次使用请允许终端访问麦克风。
+        </p>
+        <h3>切换音色和设备</h3>
+        <p>
+          在音色库导入录音后即可选用。切换音色会等本轮对话结束。设备跟随系统时，摘戴耳机会自动重新连接，中途可能会打断回复。
+        </p>
+        <h3>使用工具</h3>
+        <p>
+          试说“查一下上海明天的天气”或“打开计算器”。内置工具和普通 MCP 工具默认自动执行，等待时可以插话取消。在工具管理中可以为任意工具改为每次询问或停用。
+        </p>
+        <h3>上下文与记忆</h3>
+        <p>
+          在「上下文」页面可切换人设预设、管理长期记忆、查看静态前缀缓存与窗口预算，或手动触发上下文压缩与会话重置，也可运行离线 Harness 评测。
+        </p>
+        <h3>停止和退出</h3>
+        <p>
+          点击“停止对话”立即请求关闭麦克风。关掉网页后，服务最多等待约 90
+          秒再自动停止会话。要退出整个控制台，请在终端按 Control-C。
+        </p>
+        <div class="buttons"><button class="primary" data-close>知道了</button></div>
+      </div>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

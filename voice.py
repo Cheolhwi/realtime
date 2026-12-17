@@ -13,9 +13,9 @@ import sys
 import tempfile
 import time
 
-import voice_library
+from audio import voice_library
 
-from assets import ROOT, GIB, read_json, write_json, stamp
+from engines.assets import ROOT, GIB, read_json, write_json, stamp
 from bootstrap import args_for
 
 CACHE = ROOT.parent / "cache"
@@ -183,9 +183,9 @@ def _load_thinker(src, args, key):
 
 def load_all(args):
     import mlx.core as mx
-    import atd_engine
-    import s2_engine
-    import thinker_engine
+    from engines import atd as atd_engine
+    from engines import s2 as s2_engine
+    from engines import thinker as thinker_engine
 
     wired = mx.device_info().get("max_recommended_working_set_size", 0)
     if wired:
@@ -202,7 +202,7 @@ def load_all(args):
     thinker = thinker_engine.optimize_thinker(
         _load_thinker(src, args, key),
         audio_encoder_bits=4,
-        mtp_cache_dir=cache_dir,
+        mtp_cache_dir=ROOT if (ROOT / "thinker-mtp/complete.json").is_file() else cache_dir,
     )
     atd = atd_engine.load_and_optimize_atd(
         atd_dir,
@@ -213,8 +213,8 @@ def load_all(args):
     s2 = s2_engine.load_s2_optimized(
         s2_dir,
         cache_dir=cache_dir,
-        slow_bits=4,
-        fast_bits=4,
+        slow_bits=8,
+        fast_bits=8,
     )
     mx.synchronize()
     mx.clear_cache()
@@ -224,170 +224,28 @@ def load_all(args):
     return (thinker, atd, s2)
 
 
-def session_for(models, out, args):
-    from mlx_audio.sts.fish_realtime import FishSession
-    from runtime import PhraseCache, as_pcm, first_phrase
-    import mlx.core as mx
-    import numpy as np
+def session_for(
+    models, out, args, tools=None, *, context=None, harness=None, memory_store=None
+):
+    from agent.session import create_session
 
-    class LocalSession(FishSession):
-        def __init__(self, *a, **kw):
-            super().__init__(*a, **kw)
-            self.controls = None
-            self.last_atd_sec = None
-            raw_step = self.atd.step
-
-            def timed_step(*step_args, **step_kwargs):
-                t0 = time.monotonic()
-                res = raw_step(*step_args, **step_kwargs)
-                self.last_atd_sec = time.monotonic() - t0
-                return res
-
-            self.atd.step = timed_step
-
-        def _synthesize(self, text):
-            if getattr(self, "phrases_lru", None) is None:
-                return super()._synthesize(text)
-            stream = self.phrases_lru.play(text, super()._synthesize)
-            if self.controls is None:
-                return stream
-            return self.controls.capture(text, stream)
-
-        def _stop(self, interrupted=False):
-            completed = self.playing and not interrupted
-            if completed and self.controls is not None and self.controls.console:
-                from voice_controls import console_event
-                console_event("reply", text="".join(t for _, t in self.phrases).strip())
-            super()._stop(interrupted=interrupted)
-            if self.controls is not None:
-                self.controls.finish(completed)
-
-        def warmup(self):
-            import atd_engine
-
-            atd_engine.warm_preroll(self.atd.model)
-            detector = self.atd.model.create_streaming_session()
-            detector.step(np.zeros(detector.samples_needed, np.float32))
-            session = self.input.model.create_streaming_session(enable_thinking=False)
-            session.feed(np.zeros(16320, np.float32))
-            reply = session.draft()
-            reply.step(max_decode_tokens=2)
-            reply.cancel()
-            stream = self._synthesize("你好。")
-            try:
-                mx.eval(next(stream).audio)
-            finally:
-                stream.close()
-            codec = getattr(getattr(self, "tts", None), "codec", None)
-            if codec is not None and hasattr(codec, "streaming_step"):
-                n_cb = (
-                    getattr(getattr(self.tts, "_s2_engine", None), "num_codebooks", None)
-                    or getattr(getattr(self.tts, "model", None), "num_codebooks", 10)
-                )
-                for t_len in (2, 4):
-                    codec.reset_streaming_state()
-                    mx.eval(
-                        codec.streaming_step(mx.zeros((1, n_cb, t_len), dtype=mx.int32))
-                    )
-                codec.reset_streaming_state()
-            detector.step(np.zeros(detector.samples_needed, np.float32))
-            if self.seed is not None:
-                mx.random.seed(self.seed)
-
-        def advance(self):
-            if self.reply is None:
-                if (
-                    not self.listening
-                    and not self.playing
-                    and hasattr(self.input, "prefill_pending")
-                ):
-                    return bool(self.input.prefill_pending())
-                return False
-            if self.speech is not None and self.output.buffered:
-                cap = 512 if self.playing else 192
-                if not self.reply.done and len(self.text) < cap:
-                    self.text += "".join(self.reply.step(max_decode_tokens=2))
-                    return True
-                return False
-            if not self.output.sealed and self.speech is None and not self.phrases:
-                phrase = first_phrase(self.text, self.reply.done)
-                if phrase:
-                    self.text = self.text[len(phrase) :]
-                    if phrase.strip():
-                        self.current_phrase = phrase
-                        self.speech = self._synthesize(phrase.strip())
-                    return True
-                if self.reply.done:
-                    self.output.seal()
-                    return True
-                self.text += "".join(self.reply.step(max_decode_tokens=2))
-                return True
-            return super().advance()
-
-    ref_audio = args.ref_audio
-    if isinstance(ref_audio, str):
-        from mlx_audio.utils import load_audio
-
-        ref_audio = load_audio(ref_audio, sample_rate=models[2].sample_rate)
-
-    session = LocalSession(
-        *models,
+    return create_session(
+        models,
         out,
-        system_prompt=PROMPT,
-        ref_audio=ref_audio,
-        ref_text=args.ref_text,
-        eager=not args.no_eager,
-        max_tokens=192,
-        temperature=0.0,
+        args,
+        tools,
+        context=context,
+        harness=harness,
+        memory_store=memory_store,
+        root=ROOT,
+        cache=CACHE,
+        key_for=key_for,
     )
-    print("预热 ATD、Thinker、S2 Pro…")
-    session.warmup()
-    session.controls = None
-
-    def _make_phrase_cache(voice_audio=None, voice_text=None):
-        if args.no_ssd:
-            return PhraseCache()
-        s2_key = getattr(models[2], "_s2_cache_key", None)
-        if s2_key is None:
-            import s2_engine
-
-            s2_key = s2_engine.s2_cache_key(ROOT / "s2", slow_bits=4, fast_bits=4)
-        if voice_audio is None:
-            ref_voice_key = "default"
-        else:
-            if isinstance(voice_audio, (str, Path)):
-                from mlx_audio.utils import load_audio
-
-                voice_audio = load_audio(str(voice_audio), sample_rate=models[2].sample_rate)
-            ref_voice_key = hashlib.sha256(
-                as_pcm(voice_audio).tobytes() + b"\0" + (voice_text or "").encode("utf-8")
-            ).hexdigest()
-        phrase_ns = hashlib.sha256(
-            json.dumps(
-                [s2_key, ref_voice_key, models[2].sample_rate, "f32v1"],
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
-        return PhraseCache(
-            directory=CACHE / "phrases",
-            disk_budget=64 * 1024**2,
-            namespace=phrase_ns,
-        )
-
-    session.make_phrase_cache = _make_phrase_cache
-    session.phrases_lru = _make_phrase_cache(ref_audio, args.ref_text)
-    if not args.no_ssd:
-        try:
-            from prefix import prime
-
-            result = prime(session.input, CACHE / "prefix", key_for(ROOT / "thinker"))
-            print("系统提示缓存", result)
-        except Exception as exc:
-            print("跳过系统提示缓存，使用原生预填充。", exc)
-    return session
 
 
 def native(args):
+    if read_json(ROOT / "ready.json").get("bundle"):
+        raise SystemExit("量化版 ATD 需要项目内置引擎，请去掉 --native。")
     opts = [
         sys.executable,
         "-m",
@@ -416,7 +274,7 @@ def test_question(session):
     """Use macOS speech, falling back to an in-memory independent S2 prompt."""
     import numpy as np
     import wave
-    from runtime import IN_RATE, OUT_RATE, as_pcm
+    from audio.runtime import IN_RATE, OUT_RATE, as_pcm
 
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -478,7 +336,7 @@ def test_question(session):
 def smoke(session, out, policy, *, samples=None, timeout=45):
     """Exercise real endpoints and capture output in RAM only, without opening any device."""
     import numpy as np
-    from runtime import IN_RATE, OUT_RATE
+    from audio.runtime import IN_RATE, OUT_RATE
 
     pcm = test_question(session) if samples is None else samples
     pcm = np.pad(pcm, (IN_RATE, IN_RATE * 8))
@@ -519,11 +377,11 @@ def smoke(session, out, policy, *, samples=None, timeout=45):
 
 def live(session, out, policy, args):
     if not args.no_aec:
-        from fish_aec import live as live_with_aec
+        from audio.fish_aec import live as live_with_aec
 
         return live_with_aec(session, out, policy, args)
 
-    from audio_devices import live as live_without_aec
+    from audio.devices import live as live_without_aec
 
     return live_without_aec(session, out, policy, args)
 
@@ -533,6 +391,10 @@ def main():
         check()
         return
     args = args_for(sys.argv[1:])
+    if getattr(args, "harness", None) is not None:
+        import harness_eval
+
+        raise SystemExit(harness_eval.main(["--suite", args.harness]))
     if voice_library.manage(args):
         return
     try:
@@ -543,13 +405,18 @@ def main():
     if args.native:
         native(args)
     import mlx.core as mx
-    from runtime import AudioOut, Policy, OUT_RATE
+    from audio.runtime import AudioOut, Policy, OUT_RATE
 
     if args.preview_voice is not None:
-        from s2_engine import load_s2_optimized
-        from voice_controls import preview
+        from engines.s2 import load_s2_optimized
+        from agent.controls import preview
 
-        tts = load_s2_optimized(ROOT / "s2", cache_dir=None if args.no_ssd else CACHE)
+        tts = load_s2_optimized(
+            ROOT / "s2",
+            cache_dir=None if args.no_ssd else CACHE,
+            slow_bits=8,
+            fast_bits=8,
+        )
         preview(tts, args)
         return
     models = load_all(args)
@@ -557,20 +424,26 @@ def main():
         raise RuntimeError("S2 Pro 采样率与预期 44100 Hz 不一致")
     policy = Policy(not args.no_eager)
     out = AudioOut(args.buffer)
-    session = session_for(models, out, args)
+    tools = None
+    if os.environ.get("REALTIME_CONSOLE") == "1" and not (args.prepare or args.smoke):
+        tools = json.loads(os.environ.pop("RV_TOOL_SCHEMAS", "[]"))
+    session = session_for(models, out, args, tools)
     try:
         if args.prepare:
             print("三模型加载、预热成功。下次可用 --offline。")
         elif args.smoke:
             smoke(session, out, policy)
         else:
-            from voice_controls import VoiceControls
+            from agent.controls import VoiceControls
 
             if args.voice is not None:
                 voice_library.remember(selected)
             if sys.stdin and (sys.stdin.isatty() or os.environ.get("REALTIME_CONSOLE") == "1"):
                 session.controls = VoiceControls(selected)
-                print("终端命令 · /voices 列表 · /voice 名称 切换 · /save-voice 名称 保存上一句")
+                print(
+                    "终端命令 · /voices 列表 · /voice 名称 切换 · /save-voice 名称 · "
+                    "/context 上下文 · /compact 压缩 · /reset 重置 · /preset · /memory"
+                )
             live(session, out, policy, args)
     except KeyboardInterrupt:
         print("\n停止聆听。")

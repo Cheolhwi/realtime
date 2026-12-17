@@ -8,3 +8,16 @@ __pycache__/
 *.pyc
 .DS_Store
 voices/
+mcp.local.json
+tool_policies.local.json
+context_profile.local.json
+delegate.local.json
+memory.local.sqlite*
+traces/
+downloads/
+*.local.json
+.env
+.env.*
+.release/
+.ruff_cache/
+*.safetensors
